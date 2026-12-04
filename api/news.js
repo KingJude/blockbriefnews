@@ -27,13 +27,37 @@ function atomLink(block) {
   }
   return '';
 }
+function bitcoinMagazineSummary(description, title, link) {
+  const paragraphs = [...description.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)];
+  if (paragraphs.length < 3) return description;
+  const first = paragraphs[0], last = paragraphs.at(-1);
+  if (first.index !== 0 || last.index + last[0].length !== description.length) return description;
+
+  const headerLinks = [...first[1].matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+  const publisher = 'Bitcoin Magazine';
+  if (headerLinks.length !== 2 ||
+      articleUrl(headerLinks[0][1]) !== 'https://bitcoinmagazine.com/' ||
+      stripHtml(headerLinks[0][2]) !== publisher ||
+      articleUrl(headerLinks[1][1]) !== link ||
+      stripHtml(headerLinks[1][2]) !== title ||
+      stripHtml(first[1]) !== `${publisher} ${title}`) return description;
+
+  const footer = stripHtml(last[1]);
+  if (!footer.startsWith(`This post ${title} first appeared on ${publisher} and is written by `)) return description;
+
+  const summary = description.slice(first[0].length, last.index);
+  return stripHtml(summary) ? summary : description;
+}
 function parseFeed(xml, feed) {
   const rss = xml.match(/<item\b[\s\S]*?<\/item>/gi) || [], atom = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) || [];
   const items = [];
   for (const block of (rss.length ? rss : atom).slice(0, 50)) {
     const title = stripHtml(tagValue(block, ['title'])).slice(0, 500);
     const link = articleUrl(rss.length ? tagValue(block, ['link', 'guid']) : atomLink(block));
-    const description = stripHtml(tagValue(block, ['description','content:encoded','content','summary'])).slice(0, 1000);
+    const rawDescription = tagValue(block, ['description','content:encoded','content','summary']);
+    const description = stripHtml(feed.name === 'Bitcoin Magazine' && title && link
+      ? bitcoinMagazineSummary(rawDescription, title, link)
+      : rawDescription).slice(0, 1000);
     const timestamp = Date.parse(stripHtml(tagValue(block, ['pubDate','dc:date','published','updated'])));
     // Undated or malformed stories must never be promoted as newly published.
     if (!title || !link || !Number.isFinite(timestamp) || timestamp > Date.now() + 300000) continue;

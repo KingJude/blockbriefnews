@@ -69,6 +69,56 @@ test('News and RSS use the Worker cache without calls to the old website', async
   } finally {global.fetch=originalFetch;global.caches=originalCaches;}
 });
 
+test('Bitcoin Magazine summaries omit only the identified syndication wrapper in news and RSS', async () => {
+  const {default:worker} = await modulePromise;
+  const source = 'https://bitcoinmagazine.com';
+  const link = source + '/news/open-source-bitcoin-mining-lab-nairobi';
+  const title = 'Gridless and Btrust launch a Bitcoin mining lab in Nairobi';
+  const summary = 'The lab offers engineering grants and rural test sites.';
+  const plain = 'Bitcoin Magazine offers an independent check of this headline.';
+  const date = new Date(Date.now() - 60000).toUTCString();
+  const outletLink = `<a rel="nofollow" href="${source}">Bitcoin Magazine</a>`;
+  const headlineLink = `<a rel="nofollow" href="${link}">${title}</a>`;
+  const wrapper = `<p>${outletLink}<br /><img src="${source}/lab.jpg"><br />${headlineLink}</p>
+    <p>${summary}</p>
+    <p>This post ${headlineLink} first appeared on ${outletLink} and is written by <a href="${source}/authors/editor">Editor</a>.</p>`;
+  const item = (headline, url, description) => `<item><title>${headline}</title><link>${url}</link>
+    <description><![CDATA[${description}]]></description><pubDate>${date}</pubDate></item>`;
+  const rawFetch = global.fetch, rawCaches = global.caches;
+  global.caches = undefined;
+  global.fetch = async url => {
+    if (new URL(url).hostname === 'bitcoinmagazine.com') {
+      return new Response(`<rss><channel>${item(title, link, wrapper)}
+        ${item('A separate Bitcoin governance update', source + '/news/governance', '<p>' + plain + '</p>')}
+        </channel></rss>`);
+    }
+    if (new URL(url).hostname === 'decrypt.co') {
+      return new Response(`<rss><channel>${item('Independent reporting on mining equipment', 'https://decrypt.co/fixture', wrapper)}</channel></rss>`);
+    }
+    return new Response(null, {status:503});
+  };
+  try {
+    const run = pathname => worker.fetch(new Request('https://blockbriefnews.com' + pathname), {}, {waitUntil(){}});
+    const {items} = await (await run('/api/news')).json();
+    const article = items.find(story => story.link === link);
+    assert.equal(article.title, title);
+    assert.equal(article.source, 'Bitcoin Magazine');
+    assert.equal(article.pubDate, new Date(date).toISOString());
+    assert.equal(article.description, summary);
+    assert.equal(items.find(story => story.link === source + '/news/governance').description, plain);
+    assert.match(items.find(story => story.source === 'Decrypt').description, /This post .* first appeared on Bitcoin Magazine/);
+    const rss = await (await run('/feed.xml')).text();
+    const articleRss = rss.match(/<item>[\s\S]*?<\/item>/g).find(block => block.includes(`<link>${link}</link>`));
+    assert.ok(articleRss.includes(`<title>${title}</title>`));
+    assert.ok(articleRss.includes(`<description>Source: Bitcoin Magazine. ${summary}</description>`));
+    assert.ok(articleRss.includes(`<pubDate>${date}</pubDate>`));
+    assert.match(articleRss, /Bitcoin Magazine/);
+  } finally {
+    global.fetch = rawFetch;
+    global.caches = rawCaches;
+  }
+});
+
 test('Published asset manifest excludes source, tests and deployment files',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../.cloudflare/manifest.json')));
   assert.ok(manifest['/index.html']);assert.ok(manifest['/assets/world-clock-cities.json']);
