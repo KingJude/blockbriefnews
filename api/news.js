@@ -31,7 +31,10 @@ function bitcoinMagazineSummary(description, title, link) {
   const paragraphs = [...description.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)];
   if (paragraphs.length < 3) return description;
   const first = paragraphs[0], last = paragraphs.at(-1);
-  if (first.index !== 0 || last.index + last[0].length !== description.length) return description;
+  const prefix = description.slice(0, first.index);
+  const videoPrefix = /^https:\/\/bitcoinmagazine\.com\/videos\//.test(link) &&
+    /^<div\b[^>]*\bclass=["']rss-video-container["'][^>]*>[\s\S]*?<\/div>\s*<hr\b[^>]*\/?\s*>\s*$/i.test(prefix);
+  if ((prefix && !videoPrefix) || last.index + last[0].length !== description.length) return description;
 
   const headerLinks = [...first[1].matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
   const publisher = 'Bitcoin Magazine';
@@ -45,7 +48,7 @@ function bitcoinMagazineSummary(description, title, link) {
   const footer = stripHtml(last[1]);
   if (!footer.startsWith(`This post ${title} first appeared on ${publisher} and is written by `)) return description;
 
-  const summary = description.slice(first[0].length, last.index);
+  const summary = description.slice(first.index + first[0].length, last.index);
   return stripHtml(summary) ? summary : description;
 }
 function parseFeed(xml, feed) {
