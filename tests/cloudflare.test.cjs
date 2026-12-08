@@ -73,6 +73,9 @@ test('Bitcoin Magazine summaries omit only the identified syndication wrapper in
   const {default:worker} = await modulePromise;
   const source = 'https://bitcoinmagazine.com';
   const link = source + '/news/open-source-bitcoin-mining-lab-nairobi';
+  const videoLink = source + '/videos/we-might-see-smoke-but-we-dont-see-fire-erik-cason-on-ai-and-bitcoins-cryptography';
+  const videoTitle = 'We Might See Smoke but We Don’t See Fire';
+  const videoSummary = 'Erik Cason discusses AI and Bitcoin cryptography.';
   const title = 'Gridless and Btrust launch a Bitcoin mining lab in Nairobi';
   const summary = 'The lab offers engineering grants and rural test sites.';
   const plain = 'Bitcoin Magazine offers an independent check of this headline.';
@@ -82,6 +85,11 @@ test('Bitcoin Magazine summaries omit only the identified syndication wrapper in
   const wrapper = `<p>${outletLink}<br /><img src="${source}/lab.jpg"><br />${headlineLink}</p>
     <p>${summary}</p>
     <p>This post ${headlineLink} first appeared on ${outletLink} and is written by <a href="${source}/authors/editor">Editor</a>.</p>`;
+  const videoHeadline = `<a rel="nofollow" href="${videoLink}">${videoTitle}</a>`;
+  const videoWrapper = `<div class="rss-video-container"><iframe src="https://example.test/video"></iframe></div><hr />
+    <p>${outletLink}<br />${videoHeadline}</p>
+    <p>${videoSummary}</p>
+    <p>This post ${videoHeadline} first appeared on ${outletLink} and is written by Editor.</p>`;
   const item = (headline, url, description) => `<item><title>${headline}</title><link>${url}</link>
     <description><![CDATA[${description}]]></description><pubDate>${date}</pubDate></item>`;
   const rawFetch = global.fetch, rawCaches = global.caches;
@@ -89,6 +97,7 @@ test('Bitcoin Magazine summaries omit only the identified syndication wrapper in
   global.fetch = async url => {
     if (new URL(url).hostname === 'bitcoinmagazine.com') {
       return new Response(`<rss><channel>${item(title, link, wrapper)}
+        ${item(videoTitle, videoLink, videoWrapper)}
         ${item('A separate Bitcoin governance update', source + '/news/governance', '<p>' + plain + '</p>')}
         </channel></rss>`);
     }
@@ -105,6 +114,7 @@ test('Bitcoin Magazine summaries omit only the identified syndication wrapper in
     assert.equal(article.source, 'Bitcoin Magazine');
     assert.equal(article.pubDate, new Date(date).toISOString());
     assert.equal(article.description, summary);
+    assert.equal(items.find(story => story.link === videoLink).description, videoSummary);
     assert.equal(items.find(story => story.link === source + '/news/governance').description, plain);
     assert.match(items.find(story => story.source === 'Decrypt').description, /This post .* first appeared on Bitcoin Magazine/);
     const rss = await (await run('/feed.xml')).text();
@@ -113,6 +123,8 @@ test('Bitcoin Magazine summaries omit only the identified syndication wrapper in
     assert.ok(articleRss.includes(`<description>Source: Bitcoin Magazine. ${summary}</description>`));
     assert.ok(articleRss.includes(`<pubDate>${date}</pubDate>`));
     assert.match(articleRss, /Bitcoin Magazine/);
+    const videoRss = rss.match(/<item>[\s\S]*?<\/item>/g).find(block => block.includes(`<link>${videoLink}</link>`));
+    assert.ok(videoRss.includes(`<description>Source: Bitcoin Magazine. ${videoSummary}</description>`));
   } finally {
     global.fetch = rawFetch;
     global.caches = rawCaches;
