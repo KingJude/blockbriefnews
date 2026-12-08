@@ -27,6 +27,9 @@ derives security headers and redirects from
 module Worker. Generated files are ignored by Git. The Worker adds an
 `X-BlockBrief-Release` response header for deployment verification. Its temporary
 workers.dev address is marked noindex. `www` redirects to the canonical apex.
+The production entry also includes the deployed mobile-scroll assets and SDEX
+ticker alias in `cloudflare/production/`. The Cloudflare tests run through that
+entry, including its security policy and script-integrity handling.
 
 DNS uses the Cloudflare account's assigned nameservers. Keep the existing Vercel
 project and its DNS records available for rollback until the new production

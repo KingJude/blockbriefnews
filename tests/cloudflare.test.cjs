@@ -1,10 +1,13 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 const {pathToFileURL} = require('node:url');
 const path = require('node:path');
 const fs = require('node:fs');
 require('node:child_process').execFileSync(process.execPath, [path.resolve(__dirname,'../cloudflare/build.cjs')]);
-const modulePromise = import(pathToFileURL(path.resolve(__dirname,'../.cloudflare/worker.mjs')));
+const releaseDirectory = path.resolve(__dirname, '../.cloudflare');
+const {main_module: entryModule} = require(path.join(releaseDirectory, 'metadata.json'));
+const modulePromise = import(pathToFileURL(path.join(releaseDirectory, entryModule)));
 
 test('Cloudflare migration preserves redirects, methods, headers, assets and failure behavior', async t => {
   const {default:worker} = await modulePromise;
@@ -137,6 +140,36 @@ test('Published asset manifest excludes source, tests and deployment files',()=>
   assert.ok(Object.keys(manifest).every(p=>!/^\/(?:api|tests|scripts|cloudflare|\.git)\//.test(p)));
   assert.equal(manifest['/vercel.json'],undefined);
   assert.equal(manifest['/wrangler.jsonc'],undefined);
+});
+
+test('production entry keeps mobile scroll, CSP and the deployed ticker URL', async () => {
+  const {default:worker} = await modulePromise;
+  const ticker = '/crypto-ticker-sdex-mint-20261115.js';
+  const scroll = '/sdex-mobile-scroll-v1.js';
+  const origin = 'https://blockbriefnews.com';
+  const publicAssets = path.join(releaseDirectory, 'public');
+  const env = {ASSETS: {fetch: async request => {
+    const pathname = new URL(request.url).pathname;
+    const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+    const content = fs.readFileSync(path.join(publicAssets, file));
+    return new Response(content, {headers: {'Content-Type': pathname === '/' ? 'text/html' : 'application/javascript'}});
+  }}};
+  const read = (pathname, options) => worker.fetch(new Request(origin + pathname, options), env, {waitUntil(){}});
+  const homepage = await read('/');
+  const html = await homepage.text();
+  assert.equal(homepage.headers.get('X-SolanaDEX-Mobile-Scroll'), 'v1');
+  assert.ok(html.includes(`src="${ticker}?v=7"`));
+  const mobileScript = await read(scroll);
+  const integrity = `sha256-${createHash('sha256').update(await mobileScript.text()).digest('base64')}`;
+  assert.ok(html.includes(`integrity="${integrity}"`));
+  assert.ok(homepage.headers.get('Content-Security-Policy').includes(`'${integrity}'`));
+  const mintedTicker = await read(ticker);
+  assert.equal(await mintedTicker.text(), fs.readFileSync(path.join(publicAssets, 'crypto-ticker.js'), 'utf8'));
+  const etag = mintedTicker.headers.get('etag');
+  assert.equal((await read('/crypto-ticker.js', {headers: {'If-None-Match': etag}})).status, 304);
+  const tickerHead = await read(ticker, {method: 'HEAD'});
+  assert.equal(tickerHead.headers.get('etag'), etag);
+  assert.equal(tickerHead.body, null);
 });
 
 test('cache read or write failures do not interrupt healthy news, RSS or prices',async()=>{

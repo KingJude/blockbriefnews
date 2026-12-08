@@ -5,6 +5,7 @@ const {execFileSync} = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const out = path.join(root, '.cloudflare');
 const assets = path.join(out, 'public');
+const production = path.join(__dirname, 'production');
 fs.rmSync(out, {recursive:true, force:true});
 fs.mkdirSync(assets, {recursive:true});
 const config = JSON.parse(fs.readFileSync(path.join(root, 'vercel.json'), 'utf8'));
@@ -28,6 +29,13 @@ worker = worker.replace(/^import (\w+) from '\.\.\/(api\/[^']+)';$/gm, (_, varia
 });
 worker = worker.replace(/^import \{ HEADERS, REDIRECTS, RELEASE \} from '.\/generated-config.mjs';$/m, '');
 release.update(worker).update(JSON.stringify(headers)).update(JSON.stringify(redirects));
+for (const file of fs.readdirSync(production).sort()) {
+  const content = fs.readFileSync(path.join(production, file));
+  release.update(file).update(content);
+  const dest = path.join(out, 'production', file);
+  fs.mkdirSync(path.dirname(dest), {recursive:true});
+  fs.writeFileSync(dest, content);
+}
 const releaseId = release.digest('hex').slice(0,16);
 worker = `import {Buffer} from 'node:buffer';\nconst HEADERS=${JSON.stringify(headers)};\nconst REDIRECTS=${JSON.stringify(redirects)};\nconst RELEASE=${JSON.stringify(releaseId)};\n` + worker;
 fs.writeFileSync(path.join(out,'worker.mjs'),worker);
@@ -40,7 +48,7 @@ for (const file of published) {
   manifest['/'+file]={hash:crypto.createHash('sha256').update(bytes.toString('base64')+path.extname(file).slice(1)).digest('hex').slice(0,32),size:bytes.length};
 }
 fs.writeFileSync(path.join(out,'manifest.json'),JSON.stringify(manifest));
-const metadata={main_module:'worker.mjs',compatibility_date:'2026-11-08',compatibility_flags:['nodejs_compat'],bindings:[{name:'ASSETS',type:'assets'},{name:'MARKET_FEED',type:'service',service:'solanadex-main-production'}],assets:{config:{html_handling:'auto-trailing-slash',not_found_handling:'none',run_worker_first:true,_headers:assetHeaders}},observability:{enabled:true}};
+const metadata={main_module:'production/sdex-mint-entry.mjs',compatibility_date:'2026-11-08',compatibility_flags:['nodejs_compat'],bindings:[{name:'ASSETS',type:'assets'},{name:'MARKET_FEED',type:'service',service:'solanadex-main-production'}],assets:{config:{html_handling:'auto-trailing-slash',not_found_handling:'none',run_worker_first:true,_headers:assetHeaders}},observability:{enabled:true,redact_query_string:true}};
 fs.writeFileSync(path.join(out,'metadata.json'),JSON.stringify(metadata));
 fs.writeFileSync(path.join(out,'release.json'),JSON.stringify({release:releaseId,files:published.length,source:execFileSync('git',['rev-parse','HEAD'],{cwd:root}).toString().trim()},null,2));
 console.log(JSON.stringify({release:releaseId,files:published.length,workerBytes:Buffer.byteLength(worker),assetBytes:Object.values(manifest).reduce((a,x)=>a+x.size,0)}));
