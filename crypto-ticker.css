@@ -71,3 +71,29 @@ html[data-theme="light"] [data-crypto-ticker], body[data-theme="light"] [data-cr
   [data-crypto-ticker] .bbn-ticker-viewport { overflow-x: auto; }
   [data-crypto-ticker] .bbn-ticker-group[aria-hidden] { display: none; }
 }
+
+[data-crypto-ticker] {
+  --ticker-art-scrim: linear-gradient(95deg, rgb(5 9 21 / 94%) 0%, rgb(5 9 21 / 82%) 39%, rgb(5 9 21 / 40%) 73%, rgb(5 9 21 / 50%) 100%);
+  background-image: var(--ticker-art-scrim), url("https://solanadex.io/solanadex-hero/v1/crypto-ticker-cb16f3059c-r4/hero.webp");
+  background-position: center, 65% 46%;
+  background-repeat: no-repeat;
+  background-size: 100% 100%, cover;
+}
+
+html[data-theme="light"] [data-crypto-ticker],
+body[data-theme="light"] [data-crypto-ticker],
+[data-crypto-ticker][data-theme="light"] {
+  --ticker-art-scrim: linear-gradient(95deg, rgb(246 250 255 / 97%) 0%, rgb(246 250 255 / 86%) 39%, rgb(246 250 255 / 50%) 73%, rgb(246 250 255 / 62%) 100%);
+}
+
+@media (max-width: 680px) {
+  [data-crypto-ticker] {
+    --ticker-art-scrim: linear-gradient(105deg, rgb(5 9 21 / 88%), rgb(5 9 21 / 65%));
+  }
+
+  html[data-theme="light"] [data-crypto-ticker],
+  body[data-theme="light"] [data-crypto-ticker],
+  [data-crypto-ticker][data-theme="light"] {
+    --ticker-art-scrim: linear-gradient(105deg, rgb(246 250 255 / 95%), rgb(246 250 255 / 80%));
+  }
+}
