@@ -23,7 +23,7 @@ test('Cloudflare migration preserves redirects, methods, headers, assets and fai
   assert.equal(www.headers.get('Location'),'https://blockbriefnews.com/bitcoin/?x=1');
   const http=await worker.fetch(new Request('http://blockbriefnews.com/bitcoin/?x=1'),env,ctx);
   assert.equal(http.headers.get('Location'),'https://blockbriefnews.com/bitcoin/?x=1');
-  for(const endpoint of ['/api/news','/api/crypto-ticker?source=jupiter','/api/fried','/feed.xml']) {
+  for(const endpoint of ['/api/news','/api/brief','/api/crypto-ticker?source=jupiter','/api/fried','/feed.xml']) {
     const response=await get(endpoint,{method:'POST'});
     assert.equal(response.status,405);assert.equal(response.headers.get('Cache-Control'),'no-store');
   }
@@ -140,6 +140,71 @@ test('Published asset manifest excludes source, tests and deployment files',()=>
   assert.ok(Object.keys(manifest).every(p=>!/^\/(?:api|tests|scripts|cloudflare|\.git)\//.test(p)));
   assert.equal(manifest['/vercel.json'],undefined);
   assert.equal(manifest['/wrangler.jsonc'],undefined);
+  assert.ok(manifest['/story/story.js']);
+});
+
+test('Story briefs use readable article text, syndicated full text, or a labeled feed preview', async () => {
+  const {default:worker} = await modulePromise;
+  const date = new Date(Date.now() - 60000).toUTCString();
+  const fullLink = 'https://u.today/regional-mining-sites-open';
+  const feedLink = 'https://bitcoinmagazine.com/news/mining-power-pilot';
+  const previewLink = 'https://u.today/bank-publishes-its-projections';
+  const unknownLink = 'https://u.today/a-story-outside-the-feed';
+  const body = `<p>Regional mining sites will open in June. The company's initial five-year agreement covers three different regions and offers fixed rates for operators throughout the pilot period.</p>
+    <p>The new site uses power from an upgraded regional grid. Engineers spent eighteen months replacing lines and evaluating performance before receiving the necessary approvals and final equipment clearance.</p>
+    <p>Two local councils will review the operating data each quarter. Additional permits could follow next year if the new installations meet the targets and an independent review supports expansion.</p>
+    <p>Program managers announced that they will publish a separate report at the end of the year. The report will include energy and employment data from every participating installation.</p>`;
+  const item = (title, link, extra = '') => `<item><title>${title}</title><link>${link}</link><pubDate>${date}</pubDate><description>The publisher teaser.</description>${extra}</item>`;
+  const rss = items => new Response(`<rss><channel>${items}</channel></rss>`);
+  const calls = [];
+  const cache = new Map();
+  const tasks = [];
+  const originalFetch = global.fetch;
+  const originalCaches = global.caches;
+  global.caches = {default: {match: async key => cache.get(key.url)?.clone(), put: async (key, value) => cache.set(key.url, value.clone())}};
+  global.fetch = async target => {
+    const url = new URL(target.url ?? target);
+    calls.push(url.href);
+    if (url.pathname === '/robots.txt') return new Response('User-agent: *\nAllow: /', {headers: {'Content-Type': 'text/plain'}});
+    if (url.href === 'https://u.today/rss') return rss(item('Regional mining sites to open', fullLink) + item('Bank publishes its projections', previewLink));
+    if (url.href === 'https://bitcoinmagazine.com/feed') return rss(item('Power company starts a Bitcoin mining pilot', feedLink, `<content:encoded><![CDATA[${body}]]></content:encoded>`));
+    if (url.href === fullLink) return new Response(`<html><main><article itemprop="articleBody"><h1>Regional mining sites to open</h1>${body}</article></main></html>`, {headers: {'Content-Type': 'text/html'}});
+    return new Response(null, {status: 503});
+  };
+
+  const request = (link, method = 'GET') => worker.fetch(new Request('https://blockbriefnews.com/api/brief?' + new URLSearchParams({u: link}), {method}), {}, {waitUntil: promise => tasks.push(promise)});
+  try {
+    const readable = await request(fullLink);
+    assert.equal(readable.status, 200);
+    assert.equal(readable.headers.get('X-Robots-Tag'), 'noindex');
+    const article = await readable.json();
+    assert.equal(article.coverage, 'article');
+    assert.ok(article.summary.length >= 2);
+    assert.equal(article.link, fullLink);
+    await Promise.all(tasks);
+    const previousCalls = calls.length;
+    assert.equal((await request(fullLink, 'HEAD')).body, null);
+    assert.equal(calls.length, previousCalls);
+
+    const syndicated = await (await request(feedLink)).json();
+    assert.equal(syndicated.coverage, 'article');
+    assert.ok(syndicated.summary.length >= 2);
+    assert.ok(!calls.includes(feedLink));
+
+    const preview = await (await request(previewLink)).json();
+    assert.equal(preview.coverage, 'feed');
+    assert.deepEqual(preview.summary, ['The publisher teaser.']);
+
+    const unknown = await request(unknownLink);
+    assert.equal(unknown.status, 404);
+    assert.equal((await unknown.json()).link, unknownLink);
+    assert.ok(!calls.includes(unknownLink));
+    assert.equal((await request('https://unsupported.example/article')).status, 400);
+  } finally {
+    await Promise.all(tasks);
+    global.fetch = originalFetch;
+    global.caches = originalCaches;
+  }
 });
 
 test('production entry keeps mobile scroll, CSP and the deployed ticker URL', async () => {

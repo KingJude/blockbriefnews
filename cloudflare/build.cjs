@@ -29,6 +29,11 @@ worker = worker.replace(/^import (\w+) from '\.\.\/(api\/[^']+)';$/gm, (_, varia
 });
 worker = worker.replace(/^import \{ HEADERS, REDIRECTS, RELEASE \} from '.\/generated-config.mjs';$/m, '');
 release.update(worker).update(JSON.stringify(headers)).update(JSON.stringify(redirects));
+for (const file of ['brief-content.mjs', 'brief-publisher.mjs', 'brief-route.mjs']) {
+  const content = fs.readFileSync(path.join(__dirname, file));
+  release.update(file).update(content);
+  fs.writeFileSync(path.join(out, file), content);
+}
 for (const file of fs.readdirSync(production).sort()) {
   const content = fs.readFileSync(path.join(production, file));
   release.update(file).update(content);

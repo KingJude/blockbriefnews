@@ -51,7 +51,7 @@ function bitcoinMagazineSummary(description, title, link) {
   const summary = description.slice(first.index + first[0].length, last.index);
   return stripHtml(summary) ? summary : description;
 }
-function parseFeed(xml, feed) {
+function parseFeed(xml, feed, summarizeFeedArticle) {
   const rss = xml.match(/<item\b[\s\S]*?<\/item>/gi) || [], atom = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) || [];
   const items = [];
   for (const block of (rss.length ? rss : atom).slice(0, 50)) {
@@ -64,7 +64,15 @@ function parseFeed(xml, feed) {
     const timestamp = Date.parse(stripHtml(tagValue(block, ['pubDate','dc:date','published','updated'])));
     // Undated or malformed stories must never be promoted as newly published.
     if (!title || !link || !Number.isFinite(timestamp) || timestamp > Date.now() + 300000) continue;
-    items.push({source:feed.name,sourceWeight:feed.weight||0,title,description,link,pubDate:new Date(timestamp).toISOString()});
+    const item = {source:feed.name,sourceWeight:feed.weight||0,title,description,link,pubDate:new Date(timestamp).toISOString()};
+    if (summarizeFeedArticle) {
+      const body = tagValue(block, [rss.length ? 'content:encoded' : 'content']);
+      if (body && body.length <= 100000) {
+        const summary = summarizeFeedArticle(body, title);
+        if (summary.length) item.articleSummary = summary;
+      }
+    }
+    items.push(item);
   }
   return items;
 }
@@ -136,13 +144,13 @@ async function readFeedBody(response) {
   } finally { await reader.cancel().catch(() => {}); }
   return Buffer.concat(chunks).toString('utf8');
 }
-async function fetchFeed(feed){ const c=new AbortController(),timer=setTimeout(()=>c.abort(),8000); try{ const r=await fetch(feed.url,{signal:c.signal,headers:{"User-Agent":"BlockBrief/1.1 (+https://blockbriefnews.com)","Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml, */*"}}); if(!r.ok){await r.body?.cancel().catch(()=>{});throw new Error(`${feed.name} returned ${r.status}`)} const body=await readFeedBody(r); let items=feed.format==="coinbureau"?parseCoinBureau(body,feed):parseFeed(body,feed); if(!items.length)throw new Error(`${feed.name} returned no readable articles`); if(feed.cryptoOnly)items=items.filter(x=>CRYPTO_RE.test(`${x.title} ${x.description}`.toLowerCase())); return items; } finally{clearTimeout(timer);} }
-module.exports = async function handler(req, res) {
+async function fetchFeed(feed,summarizeFeedArticle){ const c=new AbortController(),timer=setTimeout(()=>c.abort(),8000); try{ const r=await fetch(feed.url,{signal:c.signal,headers:{"User-Agent":"BlockBrief/1.1 (+https://blockbriefnews.com)","Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml, */*"}}); if(!r.ok){await r.body?.cancel().catch(()=>{});throw new Error(`${feed.name} returned ${r.status}`)} const body=await readFeedBody(r); let items=feed.format==="coinbureau"?parseCoinBureau(body,feed):parseFeed(body,feed,summarizeFeedArticle); if(!items.length)throw new Error(`${feed.name} returned no readable articles`); if(feed.cryptoOnly)items=items.filter(x=>CRYPTO_RE.test(`${x.title} ${x.description}`.toLowerCase())); return items; } finally{clearTimeout(timer);} }
+module.exports = async function handler(req, res, {summarizeFeedArticle} = {}) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Allow', 'GET, HEAD, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (!['GET','HEAD'].includes(req.method)) { res.setHeader('Cache-Control','no-store'); return res.status(405).json({error:'Method not allowed'}); }
-  const settled = await Promise.allSettled(FEEDS.map(fetchFeed)), merged = [], errors = [];
+  const settled = await Promise.allSettled(FEEDS.map(feed => fetchFeed(feed, summarizeFeedArticle))), merged = [], errors = [];
   settled.forEach((r,i) => r.status === 'fulfilled' ? merged.push(...r.value) : errors.push(`${FEEDS[i].name}: ${r.reason?.message || 'feed unavailable'}`));
   merged.sort((a,b) => Date.parse(b.pubDate)-Date.parse(a.pubDate));
   const unique = [];
