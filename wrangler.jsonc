@@ -1,7 +1,7 @@
 {
   "name": "blockbriefnews-production",
   "account_id": "c4e7651fa42b6e58fb25cfec8ca04c70",
-  "main": ".cloudflare/worker.mjs",
+  "main": ".cloudflare/production/sdex-mint-entry.mjs",
   "build": {
     "command": "node --test tests/*.test.cjs && node scripts/update-csp.cjs --check && node cloudflare/build.cjs"
   },
@@ -16,5 +16,5 @@
     "not_found_handling": "none",
     "run_worker_first": true
   },
-  "observability": {"enabled": true}
+  "observability": {"enabled": true, "redact_query_string": true}
 }

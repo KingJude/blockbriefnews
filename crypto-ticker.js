@@ -11,7 +11,7 @@
     { key: 'cmc:1839', symbol: 'BNB', name: 'BNB', source: 'coinmarketcap', url: 'https://coinmarketcap.com/currencies/bnb/', iconSrc: '/assets/coins/ticker/bnb.png' },
     { key: 'cmc:52', symbol: 'XRP', name: 'XRP', source: 'coinmarketcap', url: 'https://coinmarketcap.com/currencies/xrp/', iconSrc: '/assets/coins/ticker/xrp.png' },
     { key: 'cmc:74', symbol: 'DOGE', name: 'Dogecoin', source: 'coinmarketcap', url: 'https://coinmarketcap.com/currencies/dogecoin/', iconSrc: '/assets/coins/ticker/dogecoin.png' },
-    { key: 'jup:rMVmRp5DJch9sVxJTgchcDbgkK3phgmEd9a8Yk3PLEX', symbol: 'SDEX', name: 'SolanaDEX', source: 'jupiter', url: 'https://jup.ag/tokens/rMVmRp5DJch9sVxJTgchcDbgkK3phgmEd9a8Yk3PLEX', iconSrc: '/assets/coins/ticker/sdex.png' },
+    { key: 'jup:J1sHNawTwQrRCga3w5uREEwTbrDZKT5j6WobLQKZSDEX', symbol: 'SDEX', name: 'SolanaDEX', source: 'jupiter', url: 'https://jup.ag/tokens/J1sHNawTwQrRCga3w5uREEwTbrDZKT5j6WobLQKZSDEX', iconSrc: '/assets/coins/ticker/sdex.png' },
     { key: 'jup:3LaXmnVQxMMArywUBJjGA5EKbUdJ17PFor3M5oeupump', symbol: 'FRIED', name: 'FRIED', source: 'jupiter', url: 'https://jup.ag/tokens/3LaXmnVQxMMArywUBJjGA5EKbUdJ17PFor3M5oeupump', iconSrc: '/assets/coins/ticker/fried.webp' },
   ];
 

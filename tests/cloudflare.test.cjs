@@ -1,10 +1,13 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 const {pathToFileURL} = require('node:url');
 const path = require('node:path');
 const fs = require('node:fs');
 require('node:child_process').execFileSync(process.execPath, [path.resolve(__dirname,'../cloudflare/build.cjs')]);
-const modulePromise = import(pathToFileURL(path.resolve(__dirname,'../.cloudflare/worker.mjs')));
+const releaseDirectory = path.resolve(__dirname, '../.cloudflare');
+const {main_module: entryModule} = require(path.join(releaseDirectory, 'metadata.json'));
+const modulePromise = import(pathToFileURL(path.join(releaseDirectory, entryModule)));
 
 test('Cloudflare migration preserves redirects, methods, headers, assets and failure behavior', async t => {
   const {default:worker} = await modulePromise;
@@ -20,7 +23,7 @@ test('Cloudflare migration preserves redirects, methods, headers, assets and fai
   assert.equal(www.headers.get('Location'),'https://blockbriefnews.com/bitcoin/?x=1');
   const http=await worker.fetch(new Request('http://blockbriefnews.com/bitcoin/?x=1'),env,ctx);
   assert.equal(http.headers.get('Location'),'https://blockbriefnews.com/bitcoin/?x=1');
-  for(const endpoint of ['/api/news','/api/crypto-ticker?source=jupiter','/api/fried','/feed.xml']) {
+  for(const endpoint of ['/api/news','/api/brief','/api/crypto-ticker?source=jupiter','/api/fried','/feed.xml']) {
     const response=await get(endpoint,{method:'POST'});
     assert.equal(response.status,405);assert.equal(response.headers.get('Cache-Control'),'no-store');
   }
@@ -69,12 +72,169 @@ test('News and RSS use the Worker cache without calls to the old website', async
   } finally {global.fetch=originalFetch;global.caches=originalCaches;}
 });
 
+test('Bitcoin Magazine summaries omit only the identified syndication wrapper in news and RSS', async () => {
+  const {default:worker} = await modulePromise;
+  const source = 'https://bitcoinmagazine.com';
+  const link = source + '/news/open-source-bitcoin-mining-lab-nairobi';
+  const videoLink = source + '/videos/we-might-see-smoke-but-we-dont-see-fire-erik-cason-on-ai-and-bitcoins-cryptography';
+  const videoTitle = 'We Might See Smoke but We Don’t See Fire';
+  const videoSummary = 'Erik Cason discusses AI and Bitcoin cryptography.';
+  const title = 'Gridless and Btrust launch a Bitcoin mining lab in Nairobi';
+  const summary = 'The lab offers engineering grants and rural test sites.';
+  const plain = 'Bitcoin Magazine offers an independent check of this headline.';
+  const date = new Date(Date.now() - 60000).toUTCString();
+  const outletLink = `<a rel="nofollow" href="${source}">Bitcoin Magazine</a>`;
+  const headlineLink = `<a rel="nofollow" href="${link}">${title}</a>`;
+  const wrapper = `<p>${outletLink}<br /><img src="${source}/lab.jpg"><br />${headlineLink}</p>
+    <p>${summary}</p>
+    <p>This post ${headlineLink} first appeared on ${outletLink} and is written by <a href="${source}/authors/editor">Editor</a>.</p>`;
+  const videoHeadline = `<a rel="nofollow" href="${videoLink}">${videoTitle}</a>`;
+  const videoWrapper = `<div class="rss-video-container"><iframe src="https://example.test/video"></iframe></div><hr />
+    <p>${outletLink}<br />${videoHeadline}</p>
+    <p>${videoSummary}</p>
+    <p>This post ${videoHeadline} first appeared on ${outletLink} and is written by Editor.</p>`;
+  const item = (headline, url, description) => `<item><title>${headline}</title><link>${url}</link>
+    <description><![CDATA[${description}]]></description><pubDate>${date}</pubDate></item>`;
+  const rawFetch = global.fetch, rawCaches = global.caches;
+  global.caches = undefined;
+  global.fetch = async url => {
+    if (new URL(url).hostname === 'bitcoinmagazine.com') {
+      return new Response(`<rss><channel>${item(title, link, wrapper)}
+        ${item(videoTitle, videoLink, videoWrapper)}
+        ${item('A separate Bitcoin governance update', source + '/news/governance', '<p>' + plain + '</p>')}
+        </channel></rss>`);
+    }
+    if (new URL(url).hostname === 'decrypt.co') {
+      return new Response(`<rss><channel>${item('Independent reporting on mining equipment', 'https://decrypt.co/fixture', wrapper)}</channel></rss>`);
+    }
+    return new Response(null, {status:503});
+  };
+  try {
+    const run = pathname => worker.fetch(new Request('https://blockbriefnews.com' + pathname), {}, {waitUntil(){}});
+    const {items} = await (await run('/api/news')).json();
+    const article = items.find(story => story.link === link);
+    assert.equal(article.title, title);
+    assert.equal(article.source, 'Bitcoin Magazine');
+    assert.equal(article.pubDate, new Date(date).toISOString());
+    assert.equal(article.description, summary);
+    assert.equal(items.find(story => story.link === videoLink).description, videoSummary);
+    assert.equal(items.find(story => story.link === source + '/news/governance').description, plain);
+    assert.match(items.find(story => story.source === 'Decrypt').description, /This post .* first appeared on Bitcoin Magazine/);
+    const rss = await (await run('/feed.xml')).text();
+    const articleRss = rss.match(/<item>[\s\S]*?<\/item>/g).find(block => block.includes(`<link>${link}</link>`));
+    assert.ok(articleRss.includes(`<title>${title}</title>`));
+    assert.ok(articleRss.includes(`<description>Source: Bitcoin Magazine. ${summary}</description>`));
+    assert.ok(articleRss.includes(`<pubDate>${date}</pubDate>`));
+    assert.match(articleRss, /Bitcoin Magazine/);
+    const videoRss = rss.match(/<item>[\s\S]*?<\/item>/g).find(block => block.includes(`<link>${videoLink}</link>`));
+    assert.ok(videoRss.includes(`<description>Source: Bitcoin Magazine. ${videoSummary}</description>`));
+  } finally {
+    global.fetch = rawFetch;
+    global.caches = rawCaches;
+  }
+});
+
 test('Published asset manifest excludes source, tests and deployment files',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../.cloudflare/manifest.json')));
   assert.ok(manifest['/index.html']);assert.ok(manifest['/assets/world-clock-cities.json']);
   assert.ok(Object.keys(manifest).every(p=>!/^\/(?:api|tests|scripts|cloudflare|\.git)\//.test(p)));
   assert.equal(manifest['/vercel.json'],undefined);
   assert.equal(manifest['/wrangler.jsonc'],undefined);
+  assert.ok(manifest['/story/story.js']);
+});
+
+test('Story briefs use readable article text, syndicated full text, or a labeled feed preview', async () => {
+  const {default:worker} = await modulePromise;
+  const date = new Date(Date.now() - 60000).toUTCString();
+  const fullLink = 'https://u.today/regional-mining-sites-open';
+  const feedLink = 'https://bitcoinmagazine.com/news/mining-power-pilot';
+  const previewLink = 'https://u.today/bank-publishes-its-projections';
+  const unknownLink = 'https://u.today/a-story-outside-the-feed';
+  const body = `<p>Regional mining sites will open in June. The company's initial five-year agreement covers three different regions and offers fixed rates for operators throughout the pilot period.</p>
+    <p>The new site uses power from an upgraded regional grid. Engineers spent eighteen months replacing lines and evaluating performance before receiving the necessary approvals and final equipment clearance.</p>
+    <p>Two local councils will review the operating data each quarter. Additional permits could follow next year if the new installations meet the targets and an independent review supports expansion.</p>
+    <p>Program managers announced that they will publish a separate report at the end of the year. The report will include energy and employment data from every participating installation.</p>`;
+  const item = (title, link, extra = '') => `<item><title>${title}</title><link>${link}</link><pubDate>${date}</pubDate><description>The publisher teaser.</description>${extra}</item>`;
+  const rss = items => new Response(`<rss><channel>${items}</channel></rss>`);
+  const calls = [];
+  const cache = new Map();
+  const tasks = [];
+  const originalFetch = global.fetch;
+  const originalCaches = global.caches;
+  global.caches = {default: {match: async key => cache.get(key.url)?.clone(), put: async (key, value) => cache.set(key.url, value.clone())}};
+  global.fetch = async target => {
+    const url = new URL(target.url ?? target);
+    calls.push(url.href);
+    if (url.pathname === '/robots.txt') return new Response('User-agent: *\nAllow: /', {headers: {'Content-Type': 'text/plain'}});
+    if (url.href === 'https://u.today/rss') return rss(item('Regional mining sites to open', fullLink) + item('Bank publishes its projections', previewLink));
+    if (url.href === 'https://bitcoinmagazine.com/feed') return rss(item('Power company starts a Bitcoin mining pilot', feedLink, `<content:encoded><![CDATA[${body}]]></content:encoded>`));
+    if (url.href === fullLink) return new Response(`<html><main><article itemprop="articleBody"><h1>Regional mining sites to open</h1>${body}</article></main></html>`, {headers: {'Content-Type': 'text/html'}});
+    return new Response(null, {status: 503});
+  };
+
+  const request = (link, method = 'GET') => worker.fetch(new Request('https://blockbriefnews.com/api/brief?' + new URLSearchParams({u: link}), {method}), {}, {waitUntil: promise => tasks.push(promise)});
+  try {
+    const readable = await request(fullLink);
+    assert.equal(readable.status, 200);
+    assert.equal(readable.headers.get('X-Robots-Tag'), 'noindex');
+    const article = await readable.json();
+    assert.equal(article.coverage, 'article');
+    assert.ok(article.summary.length >= 2);
+    assert.equal(article.link, fullLink);
+    await Promise.all(tasks);
+    const previousCalls = calls.length;
+    assert.equal((await request(fullLink, 'HEAD')).body, null);
+    assert.equal(calls.length, previousCalls);
+
+    const syndicated = await (await request(feedLink)).json();
+    assert.equal(syndicated.coverage, 'article');
+    assert.ok(syndicated.summary.length >= 2);
+    assert.ok(!calls.includes(feedLink));
+
+    const preview = await (await request(previewLink)).json();
+    assert.equal(preview.coverage, 'feed');
+    assert.deepEqual(preview.summary, ['The publisher teaser.']);
+
+    const unknown = await request(unknownLink);
+    assert.equal(unknown.status, 404);
+    assert.equal((await unknown.json()).link, unknownLink);
+    assert.ok(!calls.includes(unknownLink));
+    assert.equal((await request('https://unsupported.example/article')).status, 400);
+  } finally {
+    await Promise.all(tasks);
+    global.fetch = originalFetch;
+    global.caches = originalCaches;
+  }
+});
+
+test('production entry keeps mobile scroll, CSP and the deployed ticker URL', async () => {
+  const {default:worker} = await modulePromise;
+  const ticker = '/crypto-ticker-sdex-mint-20261115.js';
+  const scroll = '/sdex-mobile-scroll-v1.js';
+  const origin = 'https://blockbriefnews.com';
+  const publicAssets = path.join(releaseDirectory, 'public');
+  const env = {ASSETS: {fetch: async request => {
+    const pathname = new URL(request.url).pathname;
+    const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+    const content = fs.readFileSync(path.join(publicAssets, file));
+    return new Response(content, {headers: {'Content-Type': pathname === '/' ? 'text/html' : 'application/javascript'}});
+  }}};
+  const read = (pathname, options) => worker.fetch(new Request(origin + pathname, options), env, {waitUntil(){}});
+  const homepage = await read('/');
+  const html = await homepage.text();
+  assert.equal(homepage.headers.get('X-SolanaDEX-Mobile-Scroll'), 'v1');
+  assert.ok(html.includes(`src="${ticker}?v=7"`));
+  const mobileScript = await read(scroll);
+  const integrity = `sha256-${createHash('sha256').update(await mobileScript.text()).digest('base64')}`;
+  assert.ok(html.includes(`integrity="${integrity}"`));
+  assert.ok(homepage.headers.get('Content-Security-Policy').includes(`'${integrity}'`));
+  const mintedTicker = await read(ticker);
+  assert.equal(await mintedTicker.text(), fs.readFileSync(path.join(publicAssets, 'crypto-ticker.js'), 'utf8'));
+  const etag = mintedTicker.headers.get('etag');
+  assert.equal((await read('/crypto-ticker.js', {headers: {'If-None-Match': etag}})).status, 304);
+  const tickerHead = await read(ticker, {method: 'HEAD'});
+  assert.equal(tickerHead.headers.get('etag'), etag);
+  assert.equal(tickerHead.body, null);
 });
 
 test('cache read or write failures do not interrupt healthy news, RSS or prices',async()=>{

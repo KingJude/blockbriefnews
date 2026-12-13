@@ -3,6 +3,13 @@ import feedHandler from '../api/feed.js';
 import tickerHandler from '../api/crypto-ticker.js';
 import friedHandler from '../api/fried.js';
 import { HEADERS, REDIRECTS, RELEASE } from './generated-config.mjs';
+import { extractFeedParagraphs, summarizeArticle } from './brief-content.mjs';
+import { loadBrief } from './brief-route.mjs';
+
+function summarizeFeedArticle(content, title) {
+  const paragraphs = extractFeedParagraphs(content);
+  return paragraphs ? summarizeArticle(paragraphs, title) : [];
+}
 
 // Adapt the existing, tested API handlers without a Node HTTP server.
 export async function invoke(handler, request, options) {
@@ -33,7 +40,7 @@ async function cachedResponse(cache, key) {
 async function refreshNews(key, cache, ctx) {
   if (!pendingNews.has(key)) {
     const pending = (async () => {
-      const response = await invoke(newsHandler, new Request(key));
+      const response = await invoke(newsHandler, new Request(key), {summarizeFeedArticle});
       if (response.ok && cache) {
         const stored = new Response(response.clone().body, response);
         stored.headers.set('Cache-Control', 'public, max-age=780');
@@ -136,6 +143,8 @@ export default {
         response = await loadNews(url.origin, ctx);
       } else if (/^\/api\/news\/?$/.test(url.pathname)) {
         response = await invoke(newsHandler, request);
+      } else if (/^\/api\/brief\/?$/.test(url.pathname)) {
+        response = await loadBrief(request, ctx, () => loadNews(url.origin, ctx), RELEASE);
       } else if (url.pathname === '/feed.xml' || /^\/api\/feed\/?$/.test(url.pathname)) {
         response = await invoke(feedHandler, request, {onError, loadNews: () => loadNews(url.origin, ctx)});
       } else if (/^\/api\/crypto-ticker\/?$/.test(url.pathname)) {

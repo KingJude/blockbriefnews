@@ -27,17 +27,52 @@ function atomLink(block) {
   }
   return '';
 }
-function parseFeed(xml, feed) {
+function bitcoinMagazineSummary(description, title, link) {
+  const paragraphs = [...description.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)];
+  if (paragraphs.length < 3) return description;
+  const first = paragraphs[0], last = paragraphs.at(-1);
+  const prefix = description.slice(0, first.index);
+  const videoPrefix = /^https:\/\/bitcoinmagazine\.com\/videos\//.test(link) &&
+    /^<div\b[^>]*\bclass=["']rss-video-container["'][^>]*>[\s\S]*?<\/div>\s*<hr\b[^>]*\/?\s*>\s*$/i.test(prefix);
+  if ((prefix && !videoPrefix) || last.index + last[0].length !== description.length) return description;
+
+  const headerLinks = [...first[1].matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+  const publisher = 'Bitcoin Magazine';
+  if (headerLinks.length !== 2 ||
+      articleUrl(headerLinks[0][1]) !== 'https://bitcoinmagazine.com/' ||
+      stripHtml(headerLinks[0][2]) !== publisher ||
+      articleUrl(headerLinks[1][1]) !== link ||
+      stripHtml(headerLinks[1][2]) !== title ||
+      stripHtml(first[1]) !== `${publisher} ${title}`) return description;
+
+  const footer = stripHtml(last[1]);
+  if (!footer.startsWith(`This post ${title} first appeared on ${publisher} and is written by `)) return description;
+
+  const summary = description.slice(first.index + first[0].length, last.index);
+  return stripHtml(summary) ? summary : description;
+}
+function parseFeed(xml, feed, summarizeFeedArticle) {
   const rss = xml.match(/<item\b[\s\S]*?<\/item>/gi) || [], atom = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) || [];
   const items = [];
   for (const block of (rss.length ? rss : atom).slice(0, 50)) {
     const title = stripHtml(tagValue(block, ['title'])).slice(0, 500);
     const link = articleUrl(rss.length ? tagValue(block, ['link', 'guid']) : atomLink(block));
-    const description = stripHtml(tagValue(block, ['description','content:encoded','content','summary'])).slice(0, 1000);
+    const rawDescription = tagValue(block, ['description','content:encoded','content','summary']);
+    const description = stripHtml(feed.name === 'Bitcoin Magazine' && title && link
+      ? bitcoinMagazineSummary(rawDescription, title, link)
+      : rawDescription).slice(0, 1000);
     const timestamp = Date.parse(stripHtml(tagValue(block, ['pubDate','dc:date','published','updated'])));
     // Undated or malformed stories must never be promoted as newly published.
     if (!title || !link || !Number.isFinite(timestamp) || timestamp > Date.now() + 300000) continue;
-    items.push({source:feed.name,sourceWeight:feed.weight||0,title,description,link,pubDate:new Date(timestamp).toISOString()});
+    const item = {source:feed.name,sourceWeight:feed.weight||0,title,description,link,pubDate:new Date(timestamp).toISOString()};
+    if (summarizeFeedArticle) {
+      const body = tagValue(block, [rss.length ? 'content:encoded' : 'content']);
+      if (body && body.length <= 100000) {
+        const summary = summarizeFeedArticle(body, title);
+        if (summary.length) item.articleSummary = summary;
+      }
+    }
+    items.push(item);
   }
   return items;
 }
@@ -109,13 +144,13 @@ async function readFeedBody(response) {
   } finally { await reader.cancel().catch(() => {}); }
   return Buffer.concat(chunks).toString('utf8');
 }
-async function fetchFeed(feed){ const c=new AbortController(),timer=setTimeout(()=>c.abort(),8000); try{ const r=await fetch(feed.url,{signal:c.signal,headers:{"User-Agent":"BlockBrief/1.1 (+https://blockbriefnews.com)","Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml, */*"}}); if(!r.ok){await r.body?.cancel().catch(()=>{});throw new Error(`${feed.name} returned ${r.status}`)} const body=await readFeedBody(r); let items=feed.format==="coinbureau"?parseCoinBureau(body,feed):parseFeed(body,feed); if(!items.length)throw new Error(`${feed.name} returned no readable articles`); if(feed.cryptoOnly)items=items.filter(x=>CRYPTO_RE.test(`${x.title} ${x.description}`.toLowerCase())); return items; } finally{clearTimeout(timer);} }
-module.exports = async function handler(req, res) {
+async function fetchFeed(feed,summarizeFeedArticle){ const c=new AbortController(),timer=setTimeout(()=>c.abort(),8000); try{ const r=await fetch(feed.url,{signal:c.signal,headers:{"User-Agent":"BlockBrief/1.1 (+https://blockbriefnews.com)","Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml, */*"}}); if(!r.ok){await r.body?.cancel().catch(()=>{});throw new Error(`${feed.name} returned ${r.status}`)} const body=await readFeedBody(r); let items=feed.format==="coinbureau"?parseCoinBureau(body,feed):parseFeed(body,feed,summarizeFeedArticle); if(!items.length)throw new Error(`${feed.name} returned no readable articles`); if(feed.cryptoOnly)items=items.filter(x=>CRYPTO_RE.test(`${x.title} ${x.description}`.toLowerCase())); return items; } finally{clearTimeout(timer);} }
+module.exports = async function handler(req, res, {summarizeFeedArticle} = {}) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Allow', 'GET, HEAD, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (!['GET','HEAD'].includes(req.method)) { res.setHeader('Cache-Control','no-store'); return res.status(405).json({error:'Method not allowed'}); }
-  const settled = await Promise.allSettled(FEEDS.map(fetchFeed)), merged = [], errors = [];
+  const settled = await Promise.allSettled(FEEDS.map(feed => fetchFeed(feed, summarizeFeedArticle))), merged = [], errors = [];
   settled.forEach((r,i) => r.status === 'fulfilled' ? merged.push(...r.value) : errors.push(`${FEEDS[i].name}: ${r.reason?.message || 'feed unavailable'}`));
   merged.sort((a,b) => Date.parse(b.pubDate)-Date.parse(a.pubDate));
   const unique = [];

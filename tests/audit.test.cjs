@@ -171,22 +171,70 @@ test('World clock avoids repeated DOM writes within a minute and while hidden',(
   Clock.prototype.tick.call(widget);assert.equal(writes,5);
 });
 
-test('expired briefs retain current and historical publisher links but reject unsafe fallbacks',async()=>{
-  const script=[...read('story/index.html').matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].at(-1)[1].replace(/load\(\)$/,'');
-  for(const [url,allowed] of [
-    ['https://bitcoinmagazine.com/archive/example',true],
-    ['https://coingape.com/archive/example',true],
-    ['https://bitcoinmagazine.com.evil.example/story',false],
-    ['https://private@bitcoinmagazine.com/story',false],
-    ['http://bitcoinmagazine.com/story',false],
-    ['javascript:alert(1)',false]
+async function renderBrief(url, request) {
+  const elements = new Map();
+  const element = () => ({
+    children: [],
+    append(child) { this.children.push(child); },
+    setAttribute(key, value) { this[key] = value; }
+  });
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  const calls = [];
+  const document = {getElementById: get, createElement: element, documentElement: {lang: 'en'}};
+  vm.runInContext(read('story/story.js'), vm.createContext({
+    URL, URLSearchParams, Date, AbortSignal, document,
+    location: {search: '?u=' + encodeURIComponent(url)},
+    fetch: async path => {
+      calls.push(path);
+      return request();
+    }
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  return {get, calls};
+}
+
+test('story page renders full source highlights and clearly labels feed excerpts', async () => {
+  const link = 'https://u.today/news-roundup';
+  const title = 'News roundup';
+  const summary = ['First development', '<b>Publisher language is displayed as text.</b>', 'Final development'];
+  for (const [coverage, expectedStatus] of [
+    ['article', 'Selected excerpts from the publisher’s article.'],
+    ['feed', 'Based on the publisher’s feed description.']
   ]) {
-    const appended=[];
-    const container={append(...nodes){appended.push(...nodes)}};
-    const c=vm.createContext({URL,URLSearchParams,Date,AbortSignal,location:{search:'?u='+encodeURIComponent(url)},fetch:async()=>Response.json({items:[]}),document:{getElementById:()=>({innerHTML:'',querySelector:()=>container}),createElement:tag=>({tagName:tag})}});
-    vm.runInContext(script,c);await c.load();
-    const links=appended.filter(node=>node.tagName==='a');
-    assert.equal(links.length,allowed?1:0,url);
-    if(allowed){assert.equal(links[0].href,url);assert.equal(links[0].rel,'noopener noreferrer')}
+    const {get, calls} = await renderBrief(link, () => Response.json({
+      title, source: 'U.Today', category: 'markets', pubDate: '2026-12-13T03:40:00.000Z', link, coverage, summary
+    }));
+    assert.deepEqual(calls, ['/api/brief?u=' + encodeURIComponent(link)]);
+    assert.equal(get('story-article').hidden, false);
+    assert.equal(get('story-title').textContent, title);
+    assert.equal(get('brief-status').textContent, expectedStatus);
+    assert.deepEqual(get('story-summary').children.map(paragraph => paragraph.textContent), summary);
+    assert.equal(get('story-date').dateTime, '2026-12-13T03:40:00.000Z');
+    assert.equal(get('story-original').href, link);
+    assert.equal(get('story-original').textContent, 'Read original at U.Today →');
+    assert.equal(get('story')['aria-busy'], 'false');
   }
+});
+
+test('expired or unavailable briefs preserve trusted publisher links', async () => {
+  for (const [url, allowed] of [
+    ['https://bitcoinmagazine.com/archive/example', true],
+    ['https://coingape.com/archive/example', true],
+    ['https://bitcoinmagazine.com.evil.example/story', false],
+    ['https://private@bitcoinmagazine.com/story', false],
+    ['http://bitcoinmagazine.com/story', false],
+    ['javascript:alert(1)', false]
+  ]) {
+    const {get, calls} = await renderBrief(url, () => Response.json({}, {status: 404}));
+    assert.equal(calls.length, allowed ? 1 : 0, url);
+    assert.equal(get('story-original').href, allowed ? url : undefined, url);
+    assert.match(get('story-status').textContent, /unavailable/);
+  }
+  const link = 'https://bitcoinmagazine.com/article';
+  const {get} = await renderBrief(link, () => { throw new Error('offline'); });
+  assert.equal(get('story-original').href, link);
+  assert.match(get('story-status').textContent, /temporarily unavailable/);
 });

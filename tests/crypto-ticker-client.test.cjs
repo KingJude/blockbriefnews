@@ -6,7 +6,7 @@ const test = require('node:test');
 const script = readFileSync(new URL('../crypto-ticker.js', `file://${__filename}`), 'utf8');
 const START = Date.parse('2026-10-20T04:00:00Z');
 const SOL = 'jup:So11111111111111111111111111111111111111112';
-const SDEX = 'jup:rMVmRp5DJch9sVxJTgchcDbgkK3phgmEd9a8Yk3PLEX';
+const SDEX = 'jup:J1sHNawTwQrRCga3w5uREEwTbrDZKT5j6WobLQKZSDEX';
 const FRIED = 'jup:3LaXmnVQxMMArywUBJjGA5EKbUdJ17PFor3M5oeupump';
 
 class Node {
@@ -100,6 +100,8 @@ test('mounts once per section, shares page requests and uses only exact configur
   assert.equal(byClass(cells[0], 'bbn-ticker-quote')[0].children[0].textContent, '$12,345.68');
   assert.equal(byClass(cells[2], 'bbn-ticker-quote')[0].children[0].textContent, '$12,345.68', 'native SOL uses its configured Jupiter mint');
   assert.equal(byClass(cells[3], 'bbn-ticker-quote')[0].children[0].textContent, '—', 'missing known-key data never becomes an invented price');
+  assert.equal(byClass(cells[6], 'bbn-ticker-quote')[0].children[0].textContent, '$12,345.68');
+  assert.equal(cells[6].children[0].href, 'https://jup.ag/tokens/J1sHNawTwQrRCga3w5uREEwTbrDZKT5j6WobLQKZSDEX');
   assert.equal(byClass(cells[7], 'bbn-ticker-quote')[0].children[0].textContent, '$0.0000345');
   assert.doesNotMatch(page.root.textContent, /untrusted|onerror|999,999/);
   const links = all(page.root, node => node.tagName === 'A');
