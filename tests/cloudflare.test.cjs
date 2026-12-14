@@ -58,18 +58,66 @@ test('News and RSS use the Worker cache without calls to the old website', async
     const run=p=>worker.fetch(new Request('https://blockbriefnews.com'+p),{},ctx);
     const first=await run('/api/news?nocache=one');
     assert.equal(first.status,200); assert.ok((await first.json()).count>0);
-    assert.equal(upstreams.length,8);assert.equal(cache.size,1);
+    await Promise.all(tasks);
+    const key = [...cache.keys()].find(url => new URL(url).pathname === '/api/news');
+    assert.ok(key);
+    assert.equal(upstreams.length,8);
     const rss=await run('/feed.xml?topic=bitcoin');
     assert.equal(rss.status,200);assert.match(await rss.text(),/<rss version="2.0"/);
     await run('/api/news?nocache=two');assert.equal(upstreams.length,8);
-    const key=[...cache.keys()][0];
     const stale=cache.get(key);stale.headers.set('X-News-Fresh-Until',String(Date.now()-1));
     global.fetch=async()=>{throw new Error('unavailable')};
     assert.equal((await run('/api/news')).status,200);await Promise.all(tasks);
     assert.equal(cache.get(key).status,200);
-    cache.clear();assert.equal((await run('/api/news')).status,502);assert.equal(cache.size,0);
-    assert.equal((await run('/feed.xml')).status,503);assert.equal(cache.size,0);
+    cache.clear();assert.equal((await run('/api/news')).status,502);assert.ok(!cache.has(key));
+    assert.equal((await run('/feed.xml')).status,503);assert.ok(!cache.has(key));
   } finally {global.fetch=originalFetch;global.caches=originalCaches;}
+});
+
+test('Category news, RSS and briefs see stories beyond the homepage window', async () => {
+  const {default:worker} = await modulePromise;
+  const origin = 'https://blockbriefnews.com';
+  const date = minutesAgo => new Date(Date.now() - minutesAgo * 60000).toUTCString();
+  const item = (title, slug, age, description = 'Recent exchange market update.') =>
+    `<item><title>${title}</title><link>https://u.today/${slug}</link><description>${description}</description><pubDate>${date(age)}</pubDate></item>`;
+  const extra = [
+    ['bitcoin', 'Bitcoin mining in Nairobi'], ['ethereum', 'Ethereum network telemetry improves'],
+    ['solana', 'Solana wallet reaches milestone'], ['regulation', 'SEC issues new stablecoin guidance']
+  ];
+  const home = Array.from({length: 36}, (_, index) => item('Market brief ' + index, 'market-brief-' + index, index + 1));
+  const older = extra.map(([topic, title], index) => item(title, 'stories-' + topic, 60 + index));
+  const cache = new Map(), tasks = [], calls = [];
+  const originalFetch = global.fetch, originalCaches = global.caches;
+  global.caches = {default: {match: async key => cache.get(key.url)?.clone(), put: async (key, value) => cache.set(key.url, value.clone())}};
+  global.fetch = async target => {
+    const url = String(target);
+    calls.push(url);
+    return url === 'https://u.today/rss' ? new Response(`<rss><channel>${home.join('')}${older.join('')}</channel></rss>`)
+      : new Response(null, {status: 503});
+  };
+  const get = (path, method = 'GET') => worker.fetch(new Request(origin + path, {method}), {}, {waitUntil: task => tasks.push(task)});
+  try {
+    assert.equal((await (await get('/api/news')).json()).count, 36);
+    await Promise.all(tasks);
+    assert.equal((await (await get('/api/news?topic=markets')).json()).count, 24);
+    for (const [topic, title] of extra) {
+      const feed = await (await get('/api/news?topic=' + topic)).json();
+      assert.ok(feed.items.some(story => story.title === title));
+      assert.ok((await (await get('/feed.xml?topic=' + topic)).text()).includes(title));
+      const link = 'https://u.today/stories-' + topic;
+      const path = '/api/brief?' + new URLSearchParams({u: link});
+      assert.equal((await get(path, 'HEAD')).status, 200);
+      assert.ok(!calls.includes(link));
+      assert.equal((await (await get(path)).json()).title, title);
+    }
+    assert.equal((await get('/api/news?topic=bitcoin&topic=solana')).status, 400);
+    assert.equal((await get('/api/news?topic=other')).status, 400);
+    assert.equal(calls.filter(url => url === 'https://u.today/rss').length, 1);
+  } finally {
+    await Promise.all(tasks);
+    global.fetch = originalFetch;
+    global.caches = originalCaches;
+  }
 });
 
 test('Bitcoin Magazine summaries omit only the identified syndication wrapper in news and RSS', async () => {

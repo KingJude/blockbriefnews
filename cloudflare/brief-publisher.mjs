@@ -13,9 +13,11 @@ const DOMAIN_RULES = new Map(PUBLISHERS.flatMap(([host, source, path]) =>
   [[host, {source, path}], ['www.' + host, {source, path}]]
 ));
 const USER_AGENT = 'BlockBrief/1.1 (+https://blockbriefnews.com)';
-const ARTICLE_BYTES = 3 * 1024 * 1024;
+const ARTICLE_BYTES = 2 * 1024 * 1024; // Match the article parser’s input limit.
 const ROBOTS_BYTES = 512 * 1024;
 const ROBOTS_TTL = 6 * 60 * 60;
+const RETRY_DEFAULT_SECONDS = 60;
+const RETRY_MAX_SECONDS = 6 * 60 * 60;
 const MAX_REDIRECTS = 2;
 
 function publisherOrigin(raw) {
@@ -135,13 +137,33 @@ async function readText(response, limit) {
   }
 }
 
-function publisherFetch(url, accept, {fetcher, signal}) {
-  return fetcher(url.href, {
+function retrySeconds(response, now) {
+  const value = response.headers.get('Retry-After')?.trim();
+  if (response.status !== 429 && (response.status !== 503 || !value)) return 0;
+  const delay = /^\d+$/.test(value || '') ? Number(value) : Math.ceil((Date.parse(value) - now) / 1000);
+  if (!Number.isFinite(delay)) return RETRY_DEFAULT_SECONDS;
+  return Math.max(0, Math.min(delay, RETRY_MAX_SECONDS));
+}
+
+async function publisherFetch(url, accept, {fetcher, signal, cache, waitUntil, retryKey}) {
+  const response = await fetcher(url.href, {
     method: 'GET',
     redirect: 'manual',
     signal,
     headers: {'User-Agent': USER_AGENT, Accept: accept}
   });
+  if (cache && waitUntil) {
+    const now = Date.now();
+    const seconds = retrySeconds(response, now);
+    if (seconds) {
+      const marker = new Response(null, {headers: {
+        'Cache-Control': 'public, max-age=' + seconds,
+        'X-Publisher-Retry-Until': String(now + seconds * 1000)
+      }});
+      waitUntil(Promise.resolve().then(() => cache.put(retryKey, marker)).catch(() => {}));
+    }
+  }
+  return response;
 }
 
 function isRedirect(response) {
@@ -197,9 +219,13 @@ export async function fetchPublisherArticle(publisher, {fetch: fetcher = globalT
   let current = fetchableArticleUrl(publisher?.url);
   if (!current) return null;
   const signal = AbortSignal.timeout(timeoutMs);
-  const options = {fetcher, signal, cache, waitUntil};
+  const publisherHost = current.url.hostname.replace(/^www\./, '');
+  const retryKey = new Request('https://blockbriefnews.com/api/brief-retry/' + publisherHost);
+  const options = {fetcher, signal, cache, waitUntil, retryKey};
   const rulesByOrigin = new Map();
   try {
+    const cooldown = await cache?.match(retryKey).catch(() => null);
+    if (Number(cooldown?.headers.get('X-Publisher-Retry-Until')) > Date.now()) return null;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
       const {source, url} = current;
       if (!rulesByOrigin.has(url.origin)) {
