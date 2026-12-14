@@ -87,7 +87,7 @@ test('publisher restrictions, unavailable robots and oversized bodies leave the 
   for (const makeResponse of [
     () => article('Article', {headers: {'X-Robots-Tag': 'nosnippet'}}),
     () => article('Article', {headers: {'X-Robots-Tag': 'max-snippet: 30'}}),
-    () => article('Article', {headers: {'Content-Length': String(4 * 1024 * 1024)}}),
+    () => article('Article', {headers: {'Content-Length': String(2.5 * 1024 * 1024)}}),
     () => article('Unavailable', {status: 429})
   ]) {
     const result = await fetchPublisherArticle(publisher, {
@@ -103,4 +103,36 @@ test('publisher restrictions, unavailable robots and oversized bodies leave the 
   }});
   assert.equal(inaccessible, null);
   assert.deepEqual(requests, ['https://u.today/robots.txt']);
+});
+
+test('publisher cooldown follows throttle responses across hostname aliases and expires', async () => {
+  const {publisherUrl, fetchPublisherArticle} = await transport;
+  const entries = new Map(), waits = [], calls = [];
+  const cache = {
+    match: async request => entries.get(request.url)?.clone(),
+    put: async (request, response) => entries.set(request.url, response.clone())
+  };
+  const options = {
+    cache, waitUntil: promise => waits.push(promise),
+    fetch(url) {
+      calls.push(url);
+      if (url.endsWith('/robots.txt')) return robots('User-agent: *\nAllow: /');
+      if (url.includes('first-story')) return article('', {status: 429, headers: {'Retry-After': '90'}});
+      if (url.includes('second-story')) return article('<p>Public report.</p>');
+      return article('', {status: 503});
+    }
+  };
+  assert.equal(await fetchPublisherArticle(publisherUrl('https://u.today/first-story'), options), null);
+  await Promise.all(waits);
+  const cooldownKey = 'https://blockbriefnews.com/api/brief-retry/u.today';
+  assert.equal(entries.get(cooldownKey).headers.get('Cache-Control'), 'public, max-age=90');
+  assert.equal(await fetchPublisherArticle(publisherUrl('https://www.u.today/second-story'), options), null);
+  assert.deepEqual(calls, ['https://u.today/robots.txt', 'https://u.today/first-story']);
+
+  entries.set(cooldownKey, new Response(null, {headers: {'X-Publisher-Retry-Until': '1'}}));
+  const publicReport = await fetchPublisherArticle(publisherUrl('https://www.u.today/second-story'), options);
+  assert.equal(publicReport.html, '<p>Public report.</p>');
+  assert.equal(await fetchPublisherArticle(publisherUrl('https://www.u.today/ordinary-error'), options), null);
+  await Promise.all(waits);
+  assert.equal(entries.get(cooldownKey).headers.get('X-Publisher-Retry-Until'), '1');
 });

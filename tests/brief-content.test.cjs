@@ -61,3 +61,43 @@ test('uses material intentionally provided through RSS and rejects previews, art
   assert.equal(extractArticle('<h1>Weekly digest</h1><meta property="og:type" content="article"><main>' +
     '<div class="article__content"><p>A concise teaser from the main story.</p></div>' + format + '</main>', url), null);
 });
+
+test('does not substitute a URL-less related article and retains visible roundup sections', async () => {
+  const {extractArticle} = await content;
+  const visibleHeadline = 'Weekly crypto digest';
+  const schema = value => '<script type="application/ld+json">' + JSON.stringify(value) + '</script>';
+  const sections = body.map((text, index) => '<h2>Subject of section ' + index + '</h2><p>' + text + '</p>').join('');
+  const article = '<h1>' + visibleHeadline + '</h1><div class="article__content">' + sections + '</div>';
+  const related = {'@type': 'NewsArticle', headline: 'Unrelated story', articleBody: body.join('\n')};
+  assert.equal(extractArticle(schema(related) + article, url).title, visibleHeadline);
+  const matching = {'@type': 'NewsArticle', mainEntityOfPage: url, headline: visibleHeadline, articleBody: body.join('\n')};
+  assert.equal(extractArticle(schema(matching) + article, url).sections.length, body.length);
+});
+
+test('honors HTML snippet restrictions and reads bodies separated only by line breaks', async () => {
+  const {extractArticle, extractFeedParagraphs} = await content;
+  const article = '<h1>Weekly digest</h1><div class="article__content">' + body.join('<br><br>') + '</div>';
+  assert.deepEqual(extractArticle(article, url).paragraphs, body);
+  assert.deepEqual(extractFeedParagraphs(body.join('<br/><br/>')), body);
+  assert.equal(extractArticle('<meta name="robots" content="index"><meta name="robots" content="nosnippet">' + article, url), null);
+  assert.equal(extractArticle('<meta name="BlockBrief" content="max-snippet:100">' + article, url), null);
+  assert.deepEqual(extractArticle('<meta name="robots" content="max-snippet:-1">' + article, url).paragraphs, body);
+});
+
+test('keeps both headline facts when a dense lead describes the response and the loss', async () => {
+  const {summarizeArticle} = await content;
+  const paragraphs = [
+    'Regional payments protocol Pine offered a 12% recovery bounty to return outstanding funds within 48 hours after a disruption caused about $4.76 million in losses from its regional business payments reserve.',
+    'The disruption drew interest from several local financial groups, which asked the payments agency to share its timeline with participating institutions.',
+    'The payments agency held technical workshops earlier in the year to explain what small businesses could expect from a separate program.',
+    'Independent auditors are reviewing requests for comment ahead of their next scheduled report. The company said the audit remained separate from a broader review of its reporting process.',
+    'A weekly advisory also included appointment information and closing times for service desks. Customers seeking ordinary account support could use their usual methods to contact the company.',
+    'The next report is expected to detail support procedures and provide an updated timetable for business account holders.'
+  ];
+  const brief = summarizeArticle(paragraphs, 'Pine offers 12% bounty to recover funds after $4.76 million disruption');
+  assert.ok(brief.length >= 2);
+  assert.match(brief.join(' '), /12%/);
+  assert.match(brief.join(' '), /\$4\.76 million/);
+  assert.match(brief.join(' '), /48 hours/);
+  assert.ok(brief.join(' ').split(/\s+/).length <= Math.ceil(paragraphs.join(' ').split(/\s+/).length * 0.23));
+});

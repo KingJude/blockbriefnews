@@ -5,6 +5,7 @@ import friedHandler from '../api/fried.js';
 import { HEADERS, REDIRECTS, RELEASE } from './generated-config.mjs';
 import { extractFeedParagraphs, summarizeArticle } from './brief-content.mjs';
 import { loadBrief } from './brief-route.mjs';
+import { createNewsSourceLoader } from './news-source-cache.mjs';
 
 function summarizeFeedArticle(content, title) {
   const paragraphs = extractFeedParagraphs(content);
@@ -40,7 +41,8 @@ async function cachedResponse(cache, key) {
 async function refreshNews(key, cache, ctx) {
   if (!pendingNews.has(key)) {
     const pending = (async () => {
-      const response = await invoke(newsHandler, new Request(key), {summarizeFeedArticle});
+      const response = await invoke(newsHandler, new Request(key), {summarizeFeedArticle, inventory: true,
+        loadSource: createNewsSourceLoader(new URL(key).origin, ctx, cache)});
       if (response.ok && cache) {
         const stored = new Response(response.clone().body, response);
         stored.headers.set('Cache-Control', 'public, max-age=780');
@@ -73,6 +75,18 @@ export async function loadNews(origin, ctx, cache = globalThis.caches?.default) 
     return response;
   }
   return refreshNews(key, cache, ctx);
+}
+
+async function topicNews(request, url, ctx) {
+  const topics = url.searchParams.getAll('topic');
+  const topic = topics[0] || '';
+  if (topics.length > 1 || (topic && !newsHandler.validTopic(topic))) return invoke(newsHandler, request);
+
+  const inventory = await loadNews(url.origin, ctx);
+  if (request.method === 'HEAD' || !inventory.ok) return inventory;
+  const data = await inventory.json();
+  const items = newsHandler.topicItems(data.items, topic);
+  return Response.json({...data, count: items.length, items}, {status: inventory.status, headers: inventory.headers});
 }
 
 function finish(response, request) {
@@ -140,13 +154,13 @@ export default {
       } else if (REDIRECTS[url.pathname]) {
         response = Response.redirect(new URL(REDIRECTS[url.pathname] + url.search, url.origin), 308);
       } else if (/^\/api\/news\/?$/.test(url.pathname) && ['GET', 'HEAD'].includes(request.method)) {
-        response = await loadNews(url.origin, ctx);
+        response = await topicNews(request, url, ctx);
       } else if (/^\/api\/news\/?$/.test(url.pathname)) {
         response = await invoke(newsHandler, request);
       } else if (/^\/api\/brief\/?$/.test(url.pathname)) {
-        response = await loadBrief(request, ctx, () => loadNews(url.origin, ctx), RELEASE);
+        response = await loadBrief(request, ctx, () => loadNews(url.origin, ctx));
       } else if (url.pathname === '/feed.xml' || /^\/api\/feed\/?$/.test(url.pathname)) {
-        response = await invoke(feedHandler, request, {onError, loadNews: () => loadNews(url.origin, ctx)});
+        response = await invoke(feedHandler, request, {onError, loadNews: () => topicNews(new Request(url), url, ctx)});
       } else if (/^\/api\/crypto-ticker\/?$/.test(url.pathname)) {
         response = await loadTicker(request, ctx, marketOptions);
       } else if (/^\/api\/fried\/?$/.test(url.pathname)) {

@@ -27,7 +27,7 @@ async function handler(req, res, options = {}) {
     // Fixed origin shares the production news cache and never fetches user-supplied URLs.
     const response = options.loadNews
       ? await options.loadNews()
-      : await fetch('https://blockbriefnews.com/api/news', { signal: AbortSignal.timeout(12000) });
+      : await fetch('https://blockbriefnews.com/api/news' + (topic ? '?topic=' + topic : ''), { signal: AbortSignal.timeout(12000) });
     if (!response.ok) throw new Error('News unavailable');
     const data = await response.json();
     if (!data.ok || !Array.isArray(data.items)) throw new Error('Invalid news response');

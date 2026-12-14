@@ -8,12 +8,27 @@ const FEEDS = [
   { name: "Coin Bureau", url: "https://coinbureau.com/explore", weight: 3, format: "coinbureau" },
   { name: "SEC", url: "https://www.sec.gov/news/pressreleases.rss", weight: 6, cryptoOnly: true }
 ];
+const TOPICS = new Set(['bitcoin', 'ethereum', 'solana', 'markets', 'regulation']);
+const HOME_LIMIT = 36;
+const TOPIC_LIMIT = 24;
+
+function decodeCodePoint(text, base) {
+  const code = Number.parseInt(text, base);
+  return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : ' ';
+}
 
 function decodeEntities(value = "") {
-  return value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, "$1").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#x2F;/gi, "/").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
+  return value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, "$1").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => decodeCodePoint(n, 10)).replace(/&#x([0-9a-f]+);/gi, (_, n) => decodeCodePoint(n, 16));
 }
 function stripHtml(value = "") { return decodeEntities(value).replace(/<script[\s\S]*?<\/script>/gi," ").replace(/<style[\s\S]*?<\/style>/gi," ").replace(/<[^>]+>/g," ").replace(/\s+/g," ").trim(); }
-function tagValue(block,tags){ for(const tag of tags){ const escaped=tag.replace(":","\\:"); const m=block.match(new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`,"i")); if(m)return decodeEntities(m[1]).trim(); } return ""; }
+function tagValue(block, tags) {
+  for (const tag of tags) {
+    const match = block.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+    const value = match && decodeEntities(match[1]).trim();
+    if (value) return value;
+  }
+  return '';
+}
 function articleUrl(value) {
   if (typeof value !== 'string' || /[\u0000-\u0020"<>]/.test(value)) return '';
   try { const url = new URL(value); return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : ''; } catch { return ''; }
@@ -144,23 +159,60 @@ async function readFeedBody(response) {
   } finally { await reader.cancel().catch(() => {}); }
   return Buffer.concat(chunks).toString('utf8');
 }
-async function fetchFeed(feed,summarizeFeedArticle){ const c=new AbortController(),timer=setTimeout(()=>c.abort(),8000); try{ const r=await fetch(feed.url,{signal:c.signal,headers:{"User-Agent":"BlockBrief/1.1 (+https://blockbriefnews.com)","Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml, */*"}}); if(!r.ok){await r.body?.cancel().catch(()=>{});throw new Error(`${feed.name} returned ${r.status}`)} const body=await readFeedBody(r); let items=feed.format==="coinbureau"?parseCoinBureau(body,feed):parseFeed(body,feed,summarizeFeedArticle); if(!items.length)throw new Error(`${feed.name} returned no readable articles`); if(feed.cryptoOnly)items=items.filter(x=>CRYPTO_RE.test(`${x.title} ${x.description}`.toLowerCase())); return items; } finally{clearTimeout(timer);} }
-module.exports = async function handler(req, res, {summarizeFeedArticle} = {}) {
+async function fetchFeed(feed, summarizeFeedArticle) {
+  const response = await fetch(feed.url, {signal: AbortSignal.timeout(8000), headers: {
+    'User-Agent': 'BlockBrief/1.1 (+https://blockbriefnews.com)',
+    'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*'
+  }});
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    const error = new Error(`${feed.name} returned ${response.status}`);
+    error.status = response.status;
+    error.retryAfter = response.headers.get('Retry-After');
+    throw error;
+  }
+  const body = await readFeedBody(response);
+  const items = feed.format === 'coinbureau' ? parseCoinBureau(body, feed) : parseFeed(body, feed, summarizeFeedArticle);
+  if (!items.length) throw new Error(`${feed.name} returned no readable articles`);
+  return feed.cryptoOnly ? items.filter(item => CRYPTO_RE.test(`${item.title} ${item.description}`.toLowerCase())) : items;
+}
+function topicItems(items, topic) {
+  return topic ? items.filter(story => story.categories.includes(topic)).slice(0, TOPIC_LIMIT) : items.slice(0, HOME_LIMIT);
+}
+function storyInventory(ranked) {
+  const included = new Set(topicItems(ranked));
+  for (const topic of TOPICS) for (const story of topicItems(ranked, topic)) included.add(story);
+  return ranked.filter(story => included.has(story));
+}
+async function handler(req, res, {summarizeFeedArticle, inventory = false,
+  loadSource = async (_url, read) => ({items: await read()})} = {}) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Allow', 'GET, HEAD, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (!['GET','HEAD'].includes(req.method)) { res.setHeader('Cache-Control','no-store'); return res.status(405).json({error:'Method not allowed'}); }
-  const settled = await Promise.allSettled(FEEDS.map(feed => fetchFeed(feed, summarizeFeedArticle))), merged = [], errors = [];
-  settled.forEach((r,i) => r.status === 'fulfilled' ? merged.push(...r.value) : errors.push(`${FEEDS[i].name}: ${r.reason?.message || 'feed unavailable'}`));
+  const topic = req.query?.topic ?? '';
+  if (topic !== '' && !TOPICS.has(topic)) { res.setHeader('Cache-Control','no-store'); return res.status(400).json({error:'Unsupported news topic'}); }
+  const settled = await Promise.allSettled(FEEDS.map(feed => loadSource(feed.url, () => fetchFeed(feed, summarizeFeedArticle))));
+  const merged = [], errors = [];
+  settled.forEach((result, index) => {
+    if (result.status === 'fulfilled') merged.push(...result.value.items);
+    const error = result.status === 'fulfilled' ? result.value.error : result.reason;
+    if (error) errors.push(`${FEEDS[index].name}: ${error.message || error}`);
+  });
   merged.sort((a,b) => Date.parse(b.pubDate)-Date.parse(a.pubDate));
   const unique = [];
   for (const item of merged) {
     if (unique.some(x => x.link === item.link || similarity(x.title,item.title) >= 0.82)) continue;
     unique.push(item);
   }
-  const items = unique.map(x => ({...x,category:categoryFor(x.title,x.description),categories:categoriesFor(x.title,x.description),score:importance(x)}))
-    .sort((a,b) => Date.parse(b.pubDate)-Date.parse(a.pubDate) || b.score-a.score).slice(0,36).map(({sourceWeight,...x}) => x);
-  res.setHeader('Cache-Control',items.length ? 's-maxage=180, stale-while-revalidate=600' : 'no-store');
-  if(req.method === 'HEAD') return res.status(items.length ? 200 : 502).end();
-  return res.status(items.length ? 200 : 502).json({ok:items.length>0,updatedAt:new Date().toISOString(),count:items.length,items,errors});
-};
+  const ranked = unique.map(x => ({...x,category:categoryFor(x.title,x.description),categories:categoriesFor(x.title,x.description),score:importance(x)}))
+    .sort((a,b) => Date.parse(b.pubDate)-Date.parse(a.pubDate) || b.score-a.score);
+  const items = (inventory ? storyInventory(ranked) : topicItems(ranked, topic)).map(({sourceWeight,...story}) => story);
+  const available = ranked.length > 0;
+  res.setHeader('Cache-Control',available ? 's-maxage=180, stale-while-revalidate=600' : 'no-store');
+  if(req.method === 'HEAD') return res.status(available ? 200 : 502).end();
+  return res.status(available ? 200 : 502).json({ok:available,updatedAt:new Date().toISOString(),count:items.length,items,errors});
+}
+module.exports = handler;
+module.exports.validTopic = topic => TOPICS.has(topic);
+module.exports.topicItems = topicItems;

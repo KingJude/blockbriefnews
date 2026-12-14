@@ -27,6 +27,9 @@ const STOP_WORDS = new Set('about after again also amid are been before being co
 const PROMOTIONAL = /^(?:(?:also|further|related)[:\s]+(?:read|reading|watch|coverage)|read (?:also|more|next|our|the full)|sign up|subscribe|follow us|join our|share this|disclaimer:|advertisement(?:\s|$)|all rights reserved|nothing (?:on this site|in this article)|the opinions expressed|this (?:article|post) (?:is for informational purposes|first appeared)|click here|(?:last )?updated\s*[:(]|editor[’']?s note\s*:)/iu;
 const ROUNDUP = /\b(?:digest|roundup|round[- ]up|top (?:weekly |daily )?(?:crypto |bitcoin |market )?news)\b/i;
 const GENERIC_HEADING = /^(?:contents|table of contents|overview|introduction|in brief|key takeaways|summary|conclusion|final thoughts|related (?:articles|coverage)|frequently asked questions|faqs|more (?:from us|news)|markets overview)\b/i;
+const CONTEXT_WORD = /^(?:it|they|he|she|this|these|that|those|however|meanwhile|in addition|as a result)\b/i;
+const PRIOR_CONTEXT = /^(?:following|after|during|ahead of|in response to|as part of)\b[^,]{8,158},\s+/i;
+const QUALIFIED_STATEMENT = /\b(?:allege[ds]?|could|claimed|may|might|reportedly|said|suggested|uncertain|would|never|denied|according)\b/i;
 
 function decodeText(value) {
   return value.replace(/&(#x[\da-f]{1,6}|#\d{1,7}|[a-z][a-z\d]{1,15});/gi, (match, entity) => {
@@ -47,6 +50,10 @@ function words(value) {
 
 function keywords(value) {
   return new Set(words(value.toLowerCase()).filter(word => word.length > 2 && !STOP_WORDS.has(word)));
+}
+
+function normalizedHeadline(value) {
+  return typeof value === 'string' ? words(cleanText(value).normalize('NFKC').toLowerCase()).join(' ') : '';
 }
 
 function attributes(markup) {
@@ -95,14 +102,24 @@ function parseMarkup(html, hostname) {
     const text = cleanText(frame.capture.parts.join(''));
     if (!text) return;
     if (frame.tag === 'h1') headlines.push(text.slice(0, 500));
-    else if (HEADING_TAGS.has(frame.tag)) frame.region?.headings.push({title: text, index: frame.region.blocks.length});
+    else if (HEADING_TAGS.has(frame.tag)) frame.region?.headings.push({title: text, index: frame.region.blocks.length,
+      directIndex: frame.region.directBlocks.length});
     else if (frame.region && frame.region.blocks.length < 250) frame.region.blocks.push(text);
+  };
+  const finishDirect = region => {
+    if (!region?.directText) return;
+    const text = cleanText(region.directText);
+    if (text && region.directBlocks.length < 250) region.directBlocks.push(text);
+    region.directText = '';
   };
   const append = text => {
     const parent = stack.at(-1);
-    if (parent?.capture && !parent.hidden && parent.capture.length < 65_536) {
+    if (!parent || parent.hidden) return;
+    if (parent.capture && parent.capture.length < 65_536) {
       parent.capture.parts.push(text.slice(0, 65_536 - parent.capture.length));
       parent.capture.length += text.length;
+    } else if (!parent.capture && parent.region && parent.region.directText.length < 65_536) {
+      parent.region.directText += text.slice(0, 65_536 - parent.region.directText.length);
     }
   };
   const closeAt = index => {
@@ -120,6 +137,7 @@ function parseMarkup(html, hostname) {
     const tag = match[2].toLowerCase();
     if (match[1]) {
       const index = stack.findLastIndex(frame => frame.tag === tag);
+      if (BLOCK_TAGS.has(tag) && !stack.at(-1)?.hidden) finishDirect(stack.at(-1)?.region);
       if (index >= 0) closeAt(index);
       continue;
     }
@@ -138,11 +156,19 @@ function parseMarkup(html, hostname) {
     }
     if (tag === 'meta') {
       const key = (attrs.property || attrs.name || attrs.itemprop || '').toLowerCase();
-      if (key && attrs.content && !meta.has(key)) meta.set(key, cleanText(attrs.content));
+      if (key && attrs.content) {
+        if (key === 'robots' || key === 'blockbrief') meta.set(key, [meta.get(key), cleanText(attrs.content)].filter(Boolean).join(', '));
+        else if (!meta.has(key)) meta.set(key, cleanText(attrs.content));
+      }
     }
-    if (tag === 'br') append(' ');
+    if (tag === 'br') {
+      const parent = stack.at(-1);
+      if (parent?.capture) append(' ');
+      else if (!parent?.hidden) finishDirect(parent?.region);
+    }
     if (VOID_TAGS.has(tag) || /\/>$/.test(match[0])) continue;
     if (BLOCK_TAGS.has(tag)) {
+      if (!stack.at(-1)?.hidden) finishDirect(stack.at(-1)?.region);
       const lastParagraph = stack.findLastIndex(frame => frame.tag === 'p');
       if (lastParagraph >= 0) closeAt(lastParagraph);
     }
@@ -158,7 +184,7 @@ function parseMarkup(html, hostname) {
     const rank = hidden ? 0 : bodyRank(tag, attrs, classes, hostname);
     let region = parent?.region;
     if (rank > (region?.rank || 0) && regions.length < 80) {
-      region = {rank, blocks: [], headings: [], pubDate: ''};
+      region = {rank, blocks: [], headings: [], directText: '', directBlocks: [], pubDate: ''};
       regions.push(region);
     }
     if (!hidden && tag === 'time' && region && !region.pubDate) region.pubDate = dateString(attrs.datetime);
@@ -170,6 +196,7 @@ function parseMarkup(html, hostname) {
   }
   append(html.slice(position));
   closeAt(0);
+  for (const region of regions) finishDirect(region);
   return {title, headlines, meta, schema, regions, accessWall};
 }
 
@@ -202,19 +229,24 @@ function comparableArticleUrl(value, base) {
   }
 }
 
-function pickSchema(nodes, url, visibleTitle) {
+function pickSchema(nodes, url, visibleTitles) {
   const articles = articleSchemas(nodes);
   const destination = comparableArticleUrl(url, url);
   const urls = item => [item.url, item.mainEntityOfPage, item['@id']].map(value => comparableArticleUrl(value, url)).filter(Boolean);
-  const matchesTitle = item => visibleTitle && typeof item.headline === 'string' &&
-    cleanText(item.headline).toLowerCase() === visibleTitle.toLowerCase();
+  const titles = new Set(visibleTitles.map(normalizedHeadline).filter(Boolean));
   return articles.find(item => urls(item).includes(destination)) ||
-    articles.find(matchesTitle) || articles.find(item => !urls(item).length);
+    articles.find(item => titles.has(normalizedHeadline(item.headline)));
 }
 
 function isRestricted(article) {
   const restricted = value => value === false || /^(?:false|0)$/i.test(String(value).trim());
   return restricted(article?.isAccessibleForFree) || [article?.hasPart].flat().some(part => restricted(part?.isAccessibleForFree));
+}
+
+function limitsSnippets(meta) {
+  const directives = [meta.get('robots'), meta.get('blockbrief')].filter(Boolean).join(', ');
+  return /\b(?:nosnippet|noai)\b/i.test(directives) ||
+    [...directives.matchAll(/\bmax-snippet:\s*(\d+)/gi)].some(match => Number(match[1]) < 1000);
 }
 
 function cleanedParagraphs(blocks) {
@@ -243,12 +275,14 @@ function schemaParagraphs(body) {
   return cleanedParagraphs(paragraphs);
 }
 
-function regionSections(region, paragraphs) {
+function regionSections(region, paragraphs, direct) {
   const body = new Set(paragraphs);
+  const blocks = direct ? region.directBlocks : region.blocks;
+  const indexKey = direct ? 'directIndex' : 'index';
   return region.headings
-    .map(({title, index}, offset, headings) => ({
-      title,
-      paragraphs: region.blocks.slice(index, headings[offset + 1]?.index).filter(block => body.has(block))
+    .map((heading, offset, headings) => ({
+      title: heading.title,
+      paragraphs: blocks.slice(heading[indexKey], headings[offset + 1]?.[indexKey]).filter(block => body.has(block))
     }))
     .filter(section => section.paragraphs.length && !PROMOTIONAL.test(section.title) && !GENERIC_HEADING.test(section.title));
 }
@@ -257,7 +291,8 @@ export function extractFeedParagraphs(html) {
   if (typeof html !== 'string' || !html.length || html.length > 300_000) return null;
   if (!/<(?:p|div|section|article|li|blockquote|br)\b/i.test(html)) return schemaParagraphs(html);
   const {regions, accessWall} = parseMarkup('<article itemprop="articleBody">' + html + '</article>', '');
-  return accessWall ? null : cleanedParagraphs(regions[0]?.blocks || []);
+  const region = regions[0];
+  return accessWall || !region ? null : cleanedParagraphs(region.blocks) || cleanedParagraphs(region.directBlocks);
 }
 
 export function extractArticle(html, url) {
@@ -266,9 +301,9 @@ export function extractArticle(html, url) {
   try { hostname = new URL(url).hostname; } catch { return null; }
   const {title, headlines, meta, schema, regions, accessWall} = parseMarkup(html, hostname);
   const visibleTitle = headlines[0] || meta.get('og:title') || '';
-  const article = pickSchema(schema, url, visibleTitle);
+  const article = pickSchema(schema, url, [headlines[0], meta.get('og:title')]);
   const wallTitle = /^(?:access denied|attention required|checking your browser|just a moment|page not found|please verify|verify you are human|request blocked|403 forbidden|404(?:\s|$)|sign in to continue|subscribe to continue)\b/i;
-  if (accessWall || isRestricted(article) || isRestricted({isAccessibleForFree: meta.get('isaccessibleforfree')}) ||
+  if (accessWall || limitsSnippets(meta) || isRestricted(article) || isRestricted({isAccessibleForFree: meta.get('isaccessibleforfree')}) ||
       wallTitle.test(title) || wallTitle.test(visibleTitle)) return null;
 
   const headline = (typeof article?.headline === 'string' && cleanText(article.headline)) || visibleTitle;
@@ -276,17 +311,21 @@ export function extractArticle(html, url) {
   const published = dateString(article?.datePublished) || dateString(meta.get('article:published_time')) ||
     dateString(meta.get('datepublished')) || dateString(meta.get('date'));
   const structured = schemaParagraphs(article?.articleBody);
-  if (structured) return {title: headline.slice(0, 500), pubDate: published, paragraphs: structured};
-
   const typedArticle = article || (meta.get('og:type') || '').toLowerCase() === 'article';
   const strongestRank = Math.max(0, ...regions.map(region => region.rank));
+  const titleText = headline.slice(0, 500);
+  const structuredWords = structured ? words(structured.join(' ')).length : 0;
   for (const region of regions.sort((a, b) => b.rank - a.rank || b.blocks.length - a.blocks.length)) {
     if (region.rank < strongestRank || (region.rank <= 20 && !typedArticle && !(region.rank === 20 && published))) continue;
-    const paragraphs = cleanedParagraphs(region.blocks);
-    if (paragraphs) return {title: headline.slice(0, 500), pubDate: published || region.pubDate,
-      paragraphs, sections: regionSections(region, paragraphs)};
+    const blocks = cleanedParagraphs(region.blocks);
+    const paragraphs = blocks || cleanedParagraphs(region.directBlocks);
+    if (!paragraphs) continue;
+    const sections = regionSections(region, paragraphs, !blocks);
+    if (structured && words(paragraphs.join(' ')).length < structuredWords &&
+        !(ROUNDUP.test(headline) && sections.length >= 2)) continue;
+    return {title: titleText, pubDate: published || region.pubDate, paragraphs, sections};
   }
-  return null;
+  return structured ? {title: titleText, pubDate: published, paragraphs: structured} : null;
 }
 
 function overlap(left, right) {
@@ -294,6 +333,12 @@ function overlap(left, right) {
   let shared = 0;
   for (const word of left) if (right.has(word)) shared++;
   return shared / Math.min(left.size, right.size);
+}
+
+function repetitive(left, right) {
+  let shared = 0;
+  for (const word of left) if (right.has(word)) shared++;
+  return shared > 0 && shared / (left.size + right.size - shared) >= 0.65;
 }
 
 function sentences(text) {
@@ -316,14 +361,45 @@ function sentenceCandidates(articleSentences, titleTerms, wordBudget) {
     const text = segment.trim();
     const length = words(text).length;
     const terms = keywords(text);
-    if (length < 7 || length > Math.min(32, wordBudget) || !/[.!?]["'’”)\]]?$/u.test(text) ||
+    if (length < 7 || length > Math.min(38, wordBudget) || !/[.!?]["'’”)\]]?$/u.test(text) ||
         PROMOTIONAL.test(text) || (text.match(/"/g) || []).length % 2) return [];
-    if (titleTerms.size >= 4 && terms.size <= titleTerms.size + 1 && overlap(terms, titleTerms) > 0.9) return [];
-    const contextPenalty = /^(?:it|they|he|she|this|these|that|those|however|meanwhile|in addition|as a result)\b/i.test(text) ? 1.5 : 0;
+    if (titleTerms.size >= 4 && terms.size === titleTerms.size && overlap(terms, titleTerms) === 1) return [];
+    const contextPenalty = CONTEXT_WORD.test(text) ? 1.5 : 0;
     const specificity = /\b\d[\d,.]*\b|[$€£]|[%]/u.test(text) ? 0.6 : 0;
     const score = overlap(titleTerms, terms) * 2 + specificity - contextPenalty;
     return [{index, text, length, terms, score}];
   });
+}
+
+function shortenLead(text, budget) {
+  const core = text.replace(PRIOR_CONTEXT, '');
+  if (words(core).length <= budget) return core;
+  const boundary = core.match(/,\s+(?=with accompanying|along with)/i)?.index;
+  // Mark an omitted tail. Do not cut in the middle of a clause.
+  return boundary && words(core.slice(0, boundary)).length <= budget ? core.slice(0, boundary) + '…' : '';
+}
+
+function leadHighlights(segment, titleTerms, budget) {
+  const text = segment.trim();
+  if (!text || CONTEXT_WORD.test(text) || PROMOTIONAL.test(text) || !/[.!?]["'’”)\]]?$/u.test(text) ||
+      (text.match(/"/g) || []).length % 2 || overlap(titleTerms, keywords(text)) < 0.27 || words(text).length < 9) return [];
+  const highlight = passage => ({
+    index: 0, text: passage.charAt(0).toUpperCase() + passage.slice(1), length: words(passage).length, terms: keywords(passage)
+  });
+  const wordsInLead = words(text).length;
+  const shortBudget = Math.min(budget - 7, 38);
+  if (wordsInLead > shortBudget || wordsInLead >= 32) {
+    const split = /\s+after\s+(?=(?:an?|the)\s+[\p{L}-]+\s+(?:caused|triggered|led to|resulted in)\b)/iu.exec(text);
+    if (split && wordsInLead <= budget + 1 && !QUALIFIED_STATEMENT.test(text.slice(0, split.index))) {
+      const first = highlight(text.slice(0, split.index).replace(/,$/, '') + '.');
+      const second = highlight(text.slice(split.index + split[0].length));
+      if (first.length >= 7 && second.length >= 7 && first.length + second.length <= budget) return [first, second];
+    }
+    const shorter = shortenLead(text, shortBudget);
+    if (shorter && overlap(titleTerms, keywords(shorter)) >= 0.27) return [highlight(shorter)];
+    if (wordsInLead > Math.min(budget, 42)) return [];
+  }
+  return [highlight(text)];
 }
 
 function summarizeSections(sections, titleTerms, wordBudget) {
@@ -346,7 +422,7 @@ function summarizeSections(sections, titleTerms, wordBudget) {
         (a.score + overlap(a.terms, section.terms) * 2 - a.index * 0.14));
     const matching = informative.find(candidate => candidate.length <= limit);
     const choice = matching || (section.length <= limit && {text: section.title, length: section.length, terms: section.terms});
-    if (!choice || selected.some(candidate => overlap(candidate.terms, choice.terms) > 0.72)) continue;
+    if (!choice || selected.some(candidate => repetitive(candidate.terms, choice.terms))) continue;
     selected.push(choice);
     remaining -= choice.length;
   }
@@ -364,26 +440,30 @@ export function summarizeArticle(paragraphs, title = '', sections = []) {
     if (sectionSummary.length) return sectionSummary;
   }
   const articleSentences = sentences(combined);
-  const candidates = sentenceCandidates(articleSentences, titleTerms, wordBudget);
+  const picked = leadHighlights(articleSentences[0], titleTerms, wordBudget);
+  const candidates = sentenceCandidates(articleSentences, titleTerms, wordBudget).filter(candidate => !picked.length || candidate.index > 0);
   const slots = Math.min(wordBudget >= 63 ? 4 : 3, articleSentences.length);
   const ranges = Array.from({length: slots}, (_, index) => candidates
     .filter(candidate => Math.min(slots - 1, Math.floor(candidate.index * slots / articleSentences.length)) === index)
     .sort((a, b) => b.score - a.score || a.index - b.index));
-  const picked = [];
   const missed = [];
-  let remaining = wordBudget;
+  let remaining = wordBudget - picked.reduce((total, item) => total + item.length, 0);
   const choose = (range, limit) => {
     const best = range.find(candidate => candidate.length <= limit &&
-      !picked.some(previous => overlap(candidate.terms, previous.terms) > 0.72));
+      !picked.some(previous => repetitive(candidate.terms, previous.terms)));
     if (!best) return false;
     picked.push(best);
     remaining -= best.length;
     return true;
   };
   for (const [index, range] of ranges.entries()) {
+    if (picked.length >= slots) break;
     const future = ranges.slice(index).filter(bucket => bucket.length).length;
     if (!choose(range, Math.min(remaining, Math.floor(remaining / Math.max(1, future)) + 4))) missed.push(range);
   }
-  for (const range of missed) choose(range, remaining);
+  for (const range of missed) {
+    if (picked.length >= slots) break;
+    choose(range, remaining);
+  }
   return picked.sort((a, b) => a.index - b.index).map(({text}) => text);
 }

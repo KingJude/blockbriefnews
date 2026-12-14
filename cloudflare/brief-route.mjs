@@ -1,8 +1,10 @@
+import {createHash} from 'node:crypto';
 import {extractArticle, summarizeArticle} from './brief-content.mjs';
 import {fetchPublisherArticle, publisherUrl} from './brief-publisher.mjs';
 
-const cacheSeconds = {article: 86400, feed: 600, unavailable: 180};
+const cacheSeconds = {article: 86400, feed: 180, unavailable: 90};
 const methods = 'GET, HEAD, OPTIONS';
+const pendingBriefs = new Map();
 
 function reply(body, status = 200) {
   return Response.json(body, {status, headers: {'Allow': methods, 'Cache-Control': 'no-store'}});
@@ -10,7 +12,8 @@ function reply(body, status = 200) {
 
 function withBrowserCache(response) {
   const result = new Response(response.body, response);
-  result.headers.set('Cache-Control', 'public, max-age=120');
+  result.headers.set('Cache-Control', 'public, max-age=60');
+  for (const header of ['X-Brief-Revision', 'X-Brief-Recheck', 'X-Brief-Expires']) result.headers.delete(header);
   return result;
 }
 
@@ -28,7 +31,61 @@ async function lookupStory(loadNews, url) {
   return feed.items.find(item => publisherUrl(item.link)?.url.href === url.href);
 }
 
-export async function loadBrief(request, ctx, loadNews, release, options = {}) {
+function revisionFor(story) {
+  const data = JSON.stringify([
+    story.link, story.title, story.pubDate, story.description, story.category, story.articleSummary
+  ]);
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function matchesArticle(story, requested, delivered, headline) {
+  const path = url => url.pathname.replace(/\/+$/, '');
+  if (path(requested) === path(delivered)) return true;
+  const normalize = title => title.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const feedTitle = normalize(story.title);
+  const pageTitle = normalize(headline);
+  if (!feedTitle || !pageTitle) return false;
+  if (feedTitle === pageTitle) return true;
+  const terms = new Set(feedTitle.split(' ').filter(word => word.length > 2));
+  const pageTerms = new Set(pageTitle.split(' ').filter(word => word.length > 2));
+  const common = [...terms].filter(word => pageTerms.has(word)).length;
+  return common >= 4 && common / (terms.size + pageTerms.size - common) >= 0.7;
+}
+
+function storeBrief(cache, key, ctx, body, revision) {
+  const now = Date.now();
+  const lifetime = cacheSeconds[body.coverage];
+  const response = reply(body);
+  response.headers.set('Cache-Control', 'public, max-age=' + lifetime);
+  response.headers.set('X-Brief-Revision', revision);
+  response.headers.set('X-Brief-Recheck', String(now + Math.min(lifetime, 180) * 1000));
+  response.headers.set('X-Brief-Expires', String(now + lifetime * 1000));
+  ctx.waitUntil(Promise.resolve().then(() => cache.put(key, response)).catch(() => {}));
+}
+
+async function publisherSummary(story, publisher, options) {
+  try {
+    const published = await fetchPublisherArticle(publisher, options);
+    const article = published && extractArticle(published.html, published.url);
+    return article && matchesArticle(story, publisher.url, published.url, article.title)
+      ? summarizeArticle(article.paragraphs, story.title, article.sections) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function resolveBrief(story, publisher, options) {
+  let summary = story.articleSummary?.length ? story.articleSummary : await publisherSummary(story, publisher, options);
+  let coverage = 'article';
+  if (!summary.length) {
+    summary = excerpt(story.description);
+    coverage = summary.length ? 'feed' : 'unavailable';
+  }
+  return {link: story.link, source: story.source, title: story.title,
+    category: story.category, pubDate: story.pubDate, coverage, summary};
+}
+
+export async function loadBrief(request, ctx, loadNews, options = {}) {
   if (request.method === 'OPTIONS') return new Response(null, {status: 204, headers: {'Allow': methods}});
   if (!['GET', 'HEAD'].includes(request.method)) return reply({error: 'Method not allowed'}, 405);
 
@@ -37,47 +94,42 @@ export async function loadBrief(request, ctx, loadNews, release, options = {}) {
   const publisher = links.length === 1 && [...route.searchParams].length === 1 ? publisherUrl(links[0]) : null;
   if (!publisher) return reply({error: 'A supported publisher story link is required'}, 400);
 
-  const target = new URL('/api/brief', route.origin);
+  const target = new URL('/api/_brief/v2', route.origin);
   target.searchParams.set('u', publisher.url.href);
-  target.searchParams.set('release', release);
   const key = new Request(target);
   const cache = options.cache ?? globalThis.caches?.default;
   const waitUntil = promise => ctx.waitUntil(promise);
 
+  let cached;
   try {
-    const cached = await cache?.match(key);
-    if (cached) return withBrowserCache(cached);
+    const stored = await cache?.match(key);
+    if (stored && Number(stored.headers.get('X-Brief-Expires')) > Date.now()) cached = stored;
+    if (cached && Number(cached.headers.get('X-Brief-Recheck')) > Date.now()) return withBrowserCache(cached);
   } catch { /* A cache error must not prevent reading a brief. */ }
 
   const original = {link: publisher.url.href, source: publisher.source, coverage: 'unavailable', summary: []};
   let story;
   try { story = await lookupStory(loadNews, publisher.url); }
-  catch { return reply(original, 503); }
+  catch { return cached ? withBrowserCache(cached) : reply(original, 503); }
 
-  // Only request known articles from the feed. A previously read brief can
-  // still be served from the shared cache after it rolls out of the listing.
-  if (!story) return reply(original, 404);
+  // Fetch publisher text only for known articles. Keep previously read briefs
+  // reachable from cache once they roll off the live pages.
+  if (!story) return cached ? withBrowserCache(cached) : reply(original, 404);
+  if (request.method === 'HEAD') return reply(null);
 
-  let summary = story.articleSummary || [];
-  if (!summary.length) {
-    const published = await fetchPublisherArticle(publisher, {...options, cache, waitUntil}).catch(() => null);
-    const article = published && extractArticle(published.html, published.url);
-    if (article) summary = summarizeArticle(article.paragraphs, story.title, article.sections);
+  const revision = revisionFor(story);
+  if (cached && cached.headers.get('X-Brief-Revision') === revision) return withBrowserCache(cached);
+
+  // The shared promise resolves to a plain summary, with I/O and cache writes
+  // performed in the first request's context.
+  const pendingKey = key.url + '#' + revision;
+  if (!pendingBriefs.has(pendingKey)) {
+    const pending = resolveBrief(story, publisher, {...options, cache, waitUntil}).then(body => {
+      if (cache) storeBrief(cache, key, ctx, body, revision);
+      return body;
+    });
+    pendingBriefs.set(pendingKey, pending);
+    pending.finally(() => pendingBriefs.delete(pendingKey)).catch(() => {});
   }
-
-  let coverage = 'article';
-  if (!summary.length) {
-    summary = excerpt(story.description);
-    coverage = summary.length ? 'feed' : 'unavailable';
-  }
-
-  const body = {link: story.link, source: story.source, title: story.title,
-    category: story.category, pubDate: story.pubDate, coverage, summary};
-  const response = reply(body);
-  if (cache) {
-    const stored = new Response(response.clone().body, response);
-    stored.headers.set('Cache-Control', `public, max-age=${cacheSeconds[coverage]}`);
-    waitUntil(Promise.resolve().then(() => cache.put(key, stored)).catch(() => {}));
-  }
-  return withBrowserCache(response);
+  return withBrowserCache(reply(await pendingBriefs.get(pendingKey)));
 }
