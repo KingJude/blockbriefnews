@@ -1,8 +1,8 @@
 import {createHash} from 'node:crypto';
-import {extractArticle, summarizeArticle} from './brief-content.mjs';
+import {extractArticle, isBitcoinMagazineVideo, normalizeVideoStory, summarizeArticle, videoPreview} from './brief-content.mjs';
 import {fetchPublisherArticle, publisherUrl} from './brief-publisher.mjs';
 
-const cacheSeconds = {article: 86400, feed: 180, unavailable: 90};
+const cacheSeconds = {article: 86400, 'video-preview': 180, feed: 180, unavailable: 90};
 const methods = 'GET, HEAD, OPTIONS';
 const pendingBriefs = new Map();
 
@@ -10,8 +10,13 @@ function reply(body, status = 200) {
   return Response.json(body, {status, headers: {'Allow': methods, 'Cache-Control': 'no-store'}});
 }
 
-function withBrowserCache(response) {
-  const result = new Response(response.body, response);
+async function withBrowserCache(response, publisher) {
+  let result = new Response(response.body, response);
+  if (publisher && isBitcoinMagazineVideo(publisher.url.href)) {
+    const brief = await result.json();
+    const summary = videoPreview(brief.summary, brief.title);
+    result = Response.json({...brief, coverage: summary.length ? 'video-preview' : 'unavailable', summary}, response);
+  }
   result.headers.set('Cache-Control', 'public, max-age=60');
   for (const header of ['X-Brief-Revision', 'X-Brief-Recheck', 'X-Brief-Expires']) result.headers.delete(header);
   return result;
@@ -32,10 +37,9 @@ async function lookupStory(loadNews, url) {
 }
 
 function revisionFor(story) {
-  const data = JSON.stringify([
-    story.link, story.title, story.pubDate, story.description, story.category, story.articleSummary
-  ]);
-  return createHash('sha256').update(data).digest('hex');
+  const fields = [story.link, story.title, story.pubDate, story.description, story.category, story.articleSummary];
+  if (isBitcoinMagazineVideo(story.link)) fields.push(story.videoPreview ?? null);
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
 function matchesArticle(story, requested, delivered, headline) {
@@ -67,14 +71,21 @@ async function publisherSummary(story, publisher, options) {
   try {
     const published = await fetchPublisherArticle(publisher, options);
     const article = published && extractArticle(published.html, published.url);
-    return article && matchesArticle(story, publisher.url, published.url, article.title)
-      ? summarizeArticle(article.paragraphs, story.title, article.sections) : [];
+    if (!article || !matchesArticle(story, publisher.url, published.url, article.title)) return [];
+    return isBitcoinMagazineVideo(publisher.url.href) ? videoPreview(article.paragraphs, story.title)
+      : summarizeArticle(article.paragraphs, story.title, article.sections);
   } catch {
     return [];
   }
 }
 
 async function resolveBrief(story, publisher, options) {
+  if (isBitcoinMagazineVideo(publisher.url.href)) {
+    const preview = normalizeVideoStory(story).videoPreview || await publisherSummary(story, publisher, options);
+    const summary = preview.length ? preview : videoPreview(excerpt(story.description), story.title);
+    return {link: story.link, source: story.source, title: story.title, category: story.category,
+      pubDate: story.pubDate, coverage: summary.length ? 'video-preview' : 'unavailable', summary};
+  }
   let summary = story.articleSummary?.length ? story.articleSummary : await publisherSummary(story, publisher, options);
   let coverage = 'article';
   if (!summary.length) {
@@ -104,21 +115,21 @@ export async function loadBrief(request, ctx, loadNews, options = {}) {
   try {
     const stored = await cache?.match(key);
     if (stored && Number(stored.headers.get('X-Brief-Expires')) > Date.now()) cached = stored;
-    if (cached && Number(cached.headers.get('X-Brief-Recheck')) > Date.now()) return withBrowserCache(cached);
-  } catch { /* A cache error must not prevent reading a brief. */ }
+    if (cached && Number(cached.headers.get('X-Brief-Recheck')) > Date.now()) return await withBrowserCache(cached, publisher);
+  } catch { cached = undefined; }
 
   const original = {link: publisher.url.href, source: publisher.source, coverage: 'unavailable', summary: []};
   let story;
   try { story = await lookupStory(loadNews, publisher.url); }
-  catch { return cached ? withBrowserCache(cached) : reply(original, 503); }
+  catch { return cached ? withBrowserCache(cached, publisher) : reply(original, 503); }
 
   // Fetch publisher text only for known articles. Keep previously read briefs
   // reachable from cache once they roll off the live pages.
-  if (!story) return cached ? withBrowserCache(cached) : reply(original, 404);
+  if (!story) return cached ? withBrowserCache(cached, publisher) : reply(original, 404);
   if (request.method === 'HEAD') return reply(null);
 
   const revision = revisionFor(story);
-  if (cached && cached.headers.get('X-Brief-Revision') === revision) return withBrowserCache(cached);
+  if (cached && cached.headers.get('X-Brief-Revision') === revision) return withBrowserCache(cached, publisher);
 
   // The shared promise resolves to a plain summary, with I/O and cache writes
   // performed in the first request's context.

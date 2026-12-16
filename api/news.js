@@ -83,8 +83,7 @@ function parseFeed(xml, feed, summarizeFeedArticle) {
     if (summarizeFeedArticle) {
       const body = tagValue(block, [rss.length ? 'content:encoded' : 'content']);
       if (body && body.length <= 100000) {
-        const summary = summarizeFeedArticle(body, title);
-        if (summary.length) item.articleSummary = summary;
+        Object.assign(item, summarizeFeedArticle(body, title, link));
       }
     }
     items.push(item);
