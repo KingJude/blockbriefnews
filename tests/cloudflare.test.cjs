@@ -348,3 +348,95 @@ test('Worker does not invent visitor identities or disclose them to public trans
     assert.ok(observed.every(headers=>!headers.has('CF-Connecting-IP')&&!headers.has('X-Forwarded-For')));
   } finally {global.fetch=originalFetch;}
 });
+
+test('Bitcoin Magazine video previews omit production notes in cold and older edge data', async () => {
+  const {default:worker} = await modulePromise;
+  const origin = 'https://blockbriefnews.com';
+  const publisher = 'https://bitcoinmagazine.com';
+  const path = '/videos/yale-cryptographer-reveals-new-method-to-make-your-bitcoin-quantum-safe';
+  const link = publisher + path;
+  const title = 'Yale Cryptographer Reveals New Method to Make Your Bitcoin Quantum-Safe';
+  const lead = 'Ben Fisch describes an extra signing condition that uses existing Bitcoin rules.';
+  const detail = 'The discussion also covers a hash-based signature proposal and the treatment of early coins.';
+  const sponsor = 'BMTV offers customized sponsorships for brands that want to reach a wider audience.';
+  const chapters = 'Chapters: 0:00 Is quantum computing a threat to Bitcoin right now? 0:46 How does a second lock change the design? 2:13 Where can users find the channel and sponsorship information?';
+  const body = '<p>' + [lead, detail, sponsor, chapters].join('</p><p>') + '</p>';
+  const published = new Date(Date.now() - 60000).toUTCString();
+  const item = (itemTitle, itemLink, content = '') => `<item><title>${itemTitle}</title><link>${itemLink}</link><description>${lead}</description><pubDate>${published}</pubDate>${content}</item>`;
+  const xml = items => `<rss><channel>${items}</channel></rss>`;
+  const cachedStory = {link, title, description:lead, source:'Bitcoin Magazine', sourceWeight:3,
+    category:'bitcoin', pubDate:new Date(published).toISOString(), articleSummary:[detail, sponsor, chapters]};
+  const cache = new Map(), tasks = [];
+  const rawFetch = global.fetch, rawCaches = global.caches;
+  global.caches = {default:{match:async k => cache.get(k.url)?.clone(), put:async (k,v) => cache.set(k.url,v.clone())}};
+  let feedContent = `<content:encoded><![CDATA[${body}]]></content:encoded>`;
+  let includeStory = true, publisherReads = 0;
+  global.fetch = async target => {
+    const url = String(target);
+    if (url === publisher + '/feed') {
+      return new Response(xml(includeStory ? item(title, link, feedContent) : item('A Bitcoin update after the video', publisher + '/news/update')));
+    }
+    if (url === publisher + '/robots.txt') return new Response('User-agent: *\nAllow: /');
+    if (url === link) {
+      publisherReads++;
+      return new Response(`<article itemprop="articleBody"><h1>${title}</h1>${body}</article>`, {headers:{'Content-Type':'text/html'}});
+    }
+    return new Response(null, {status:503});
+  };
+  const get = pathname => worker.fetch(new Request(origin + pathname), {}, {waitUntil:task => tasks.push(task)});
+  const briefPath = '/api/brief?' + new URLSearchParams({u:link});
+  const verify = async (expectedLead = false) => {
+    const response = await get(briefPath);
+    assert.equal(response.status, 200);
+    const brief = await response.json();
+    assert.equal(brief.link, link);
+    assert.equal(brief.coverage, 'video-preview');
+    assert.ok(brief.summary.includes(detail));
+    if (expectedLead) assert.ok(brief.summary.includes(lead));
+    assert.doesNotMatch(brief.summary.join(' '), /sponsor|chapters|audience/i);
+    await Promise.all(tasks);
+  };
+  try {
+    const topic = (await (await get('/api/news?topic=bitcoin')).json()).items.find(story => story.link === link);
+    assert.equal(topic.description, lead);
+    assert.deepEqual(topic.videoPreview, [lead, detail]);
+    assert.equal(topic.articleSummary, undefined);
+    assert.match(await (await get('/feed.xml?topic=bitcoin')).text(), /Yale Cryptographer/);
+    await verify(true);
+    assert.equal(publisherReads, 0);
+
+    cache.clear();
+    feedContent = '';
+    await verify(true);
+    assert.equal(publisherReads, 1);
+
+    cache.clear();
+    const briefKey = origin + '/api/_brief/v2?' + new URLSearchParams({u:link});
+    const sourceKey = origin + '/api/_news-source/v1?' + new URLSearchParams({source:publisher + '/feed', state:'items'});
+    const legacyRevision = createHash('sha256').update(JSON.stringify([
+      link, title, cachedStory.pubDate, lead, 'bitcoin', cachedStory.articleSummary
+    ])).digest('hex');
+    cache.set(briefKey, Response.json({...cachedStory, coverage:'article', summary:cachedStory.articleSummary}, {
+      headers:{'X-Brief-Revision':legacyRevision, 'X-Brief-Recheck':String(Date.now() + 120000),
+        'X-Brief-Expires':String(Date.now() + 86400000)}
+    }));
+    cache.set(sourceKey, Response.json({items:[cachedStory], fetchedAt:Date.now()}));
+    const oldTopic = (await (await get('/api/news?topic=bitcoin')).json()).items.find(story => story.link === link);
+    assert.equal(oldTopic.articleSummary, undefined);
+    assert.deepEqual(oldTopic.videoPreview, [detail]);
+    await verify();
+    cache.get(briefKey).headers.set('X-Brief-Recheck','0');
+    await verify();
+    assert.equal(publisherReads, 1);
+
+    cache.get(briefKey).headers.set('X-Brief-Recheck','0');
+    for (const key of cache.keys()) if (key !== briefKey) cache.delete(key);
+    includeStory = false;
+    await verify();
+    assert.equal(publisherReads, 1);
+  } finally {
+    await Promise.all(tasks);
+    global.fetch = rawFetch;
+    global.caches = rawCaches;
+  }
+});

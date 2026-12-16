@@ -196,12 +196,13 @@ async function renderBrief(url, request) {
   return {get, calls};
 }
 
-test('story page renders full source highlights and clearly labels feed excerpts', async () => {
+test('story page labels article excerpts, video previews and feed descriptions', async () => {
   const link = 'https://u.today/news-roundup';
   const title = 'News roundup';
   const summary = ['First development', '<b>Publisher language is displayed as text.</b>', 'Final development'];
   for (const [coverage, expectedStatus] of [
     ['article', 'Selected excerpts from the publisher’s article.'],
+    ['video-preview', 'Based on the publisher’s video description.'],
     ['feed', 'Based on the publisher’s feed description.']
   ]) {
     const {get, calls} = await renderBrief(link, () => Response.json({

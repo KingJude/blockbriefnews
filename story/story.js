@@ -33,6 +33,7 @@
     const status = byId('brief-status');
     if (!summary.length) status.textContent = 'A brief is unavailable for this story.';
     else if (brief.coverage === 'article') status.textContent = 'Selected excerpts from the publisher’s article.';
+    else if (brief.coverage === 'video-preview') status.textContent = 'Based on the publisher’s video description.';
     else status.textContent = 'Based on the publisher’s feed description.';
 
     const content = byId('story-summary');

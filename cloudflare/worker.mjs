@@ -3,13 +3,20 @@ import feedHandler from '../api/feed.js';
 import tickerHandler from '../api/crypto-ticker.js';
 import friedHandler from '../api/fried.js';
 import { HEADERS, REDIRECTS, RELEASE } from './generated-config.mjs';
-import { extractFeedParagraphs, summarizeArticle } from './brief-content.mjs';
+import { extractFeedParagraphs, isBitcoinMagazineVideo, normalizeVideoStory, summarizeArticle, videoPreview } from './brief-content.mjs';
 import { loadBrief } from './brief-route.mjs';
 import { createNewsSourceLoader } from './news-source-cache.mjs';
 
-function summarizeFeedArticle(content, title) {
-  const paragraphs = extractFeedParagraphs(content);
-  return paragraphs ? summarizeArticle(paragraphs, title) : [];
+function summarizeFeedArticle(content, title, link) {
+  const video = isBitcoinMagazineVideo(link);
+  const paragraphs = extractFeedParagraphs(content, video);
+  if (!paragraphs) return {};
+  if (video) {
+    const preview = videoPreview(paragraphs, title);
+    return preview.length ? {videoPreview: preview} : {};
+  }
+  const summary = summarizeArticle(paragraphs, title);
+  return summary.length ? {articleSummary: summary} : {};
 }
 
 // Adapt the existing, tested API handlers without a Node HTTP server.
@@ -85,7 +92,7 @@ async function topicNews(request, url, ctx) {
   const inventory = await loadNews(url.origin, ctx);
   if (request.method === 'HEAD' || !inventory.ok) return inventory;
   const data = await inventory.json();
-  const items = newsHandler.topicItems(data.items, topic);
+  const items = newsHandler.topicItems(data.items, topic).map(normalizeVideoStory);
   return Response.json({...data, count: items.length, items}, {status: inventory.status, headers: inventory.headers});
 }
 

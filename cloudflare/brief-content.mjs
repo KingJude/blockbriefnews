@@ -287,12 +287,47 @@ function regionSections(region, paragraphs, direct) {
     .filter(section => section.paragraphs.length && !PROMOTIONAL.test(section.title) && !GENERIC_HEADING.test(section.title));
 }
 
-export function extractFeedParagraphs(html) {
+export function extractFeedParagraphs(html, preview = false) {
   if (typeof html !== 'string' || !html.length || html.length > 300_000) return null;
   if (!/<(?:p|div|section|article|li|blockquote|br)\b/i.test(html)) return schemaParagraphs(html);
   const {regions, accessWall} = parseMarkup('<article itemprop="articleBody">' + html + '</article>', '');
   const region = regions[0];
-  return accessWall || !region ? null : cleanedParagraphs(region.blocks) || cleanedParagraphs(region.directBlocks);
+  if (accessWall || !region) return null;
+  if (preview) return region.blocks.length ? region.blocks : region.directBlocks;
+  return cleanedParagraphs(region.blocks) || cleanedParagraphs(region.directBlocks);
+}
+
+export function isBitcoinMagazineVideo(link) {
+  if (link instanceof URL) link = link.href;
+  return typeof link === 'string' && /^https:\/\/(?:www\.)?bitcoinmagazine\.com\/videos\/[^/?#]+\/?(?:[?#]|$)/i.test(link);
+}
+
+export function videoPreview(blocks, title = '') {
+  const headline = normalizedHeadline(title);
+  const picked = [];
+  let remaining = MAX_BRIEF_WORDS;
+  for (const block of blocks) {
+    const text = cleanText(block);
+    const normalized = normalizedHeadline(text);
+    if (normalized === headline || normalized === 'bitcoin magazine ' + headline ||
+        PROMOTIONAL.test(text) || /(?:^|\s)(?:partnership enquiries|customized sponsorships|partner with us|chapters\s*:|\d{1,2}:\d{2}\s)/i.test(text)) continue;
+    for (const sentence of sentences(text)) {
+      const candidate = sentence.trim();
+      const length = words(candidate).length;
+      if (length < 7 || length > remaining || picked.includes(candidate)) continue;
+      picked.push(candidate);
+      remaining -= length;
+      if (picked.length === 3) return picked;
+    }
+  }
+  return picked;
+}
+
+export function normalizeVideoStory(story) {
+  if (!isBitcoinMagazineVideo(story.link)) return story;
+  const {articleSummary, videoPreview: preview, ...details} = story;
+  const editorial = videoPreview(preview || articleSummary || [], story.title);
+  return editorial.length ? {...details, videoPreview: editorial} : details;
 }
 
 export function extractArticle(html, url) {
@@ -317,6 +352,10 @@ export function extractArticle(html, url) {
   const structuredWords = structured ? words(structured.join(' ')).length : 0;
   for (const region of regions.sort((a, b) => b.rank - a.rank || b.blocks.length - a.blocks.length)) {
     if (region.rank < strongestRank || (region.rank <= 20 && !typedArticle && !(region.rank === 20 && published))) continue;
+    if (isBitcoinMagazineVideo(url)) {
+      const paragraphs = videoPreview(region.blocks, headline);
+      if (paragraphs.length) return {title: titleText, pubDate: published || region.pubDate, paragraphs};
+    }
     const blocks = cleanedParagraphs(region.blocks);
     const paragraphs = blocks || cleanedParagraphs(region.directBlocks);
     if (!paragraphs) continue;
