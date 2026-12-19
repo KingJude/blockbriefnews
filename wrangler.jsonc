@@ -8,6 +8,7 @@
   "compatibility_date": "2026-11-08",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
+  "preview_urls": false,
   "services": [{"binding": "MARKET_FEED", "service": "solanadex-main-production"}],
   "assets": {
     "directory": ".cloudflare/public",
