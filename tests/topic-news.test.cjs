@@ -40,12 +40,13 @@ function mount(topic, {hidden = false} = {}) {
   };
   let timestamp = Date.parse('2026-12-14T00:00:00Z');
   let response = Response.json({ok: true, items: []});
-  let timer;
+  let timer, delay;
   const requests = [];
   vm.runInNewContext(script, {
     URL, AbortSignal, document, queueMicrotask,
     Date: {now: () => timestamp, parse: Date.parse},
-    setInterval: callback => { timer = callback; },
+    setTimeout: (callback, ms) => { timer = callback; delay = ms; return 1; },
+    clearTimeout: () => { timer = undefined; },
     fetch: async url => {
       requests.push(url);
       return response.clone();
@@ -54,7 +55,8 @@ function mount(topic, {hidden = false} = {}) {
   return {grid, document, requests,
     respond(items) { response = Response.json({ok: true, items}); },
     fail() { response = Response.json({}, {status: 503}); },
-    async refresh() { timestamp += 300000; return timer(); }
+    delay: () => timer && delay,
+    async refresh(ms=300000) { timestamp += ms; return timer?.(); }
   };
 }
 
@@ -122,4 +124,22 @@ test('automatic refresh keeps a focused story alive and an outage preserves load
   await refresh();
   assert.equal(grid.children[1].children[1].children[0].textContent, 'New headline');
   assert.match(grid.children[0].textContent, /Showing previously loaded headlines/);
+});
+
+test('returning to a topic reuses the remaining refresh time and sleeps while hidden', async () => {
+  const page = mount('solana', {hidden:true});
+  assert.equal(page.delay(), undefined);
+  page.document.hidden = false;
+  await page.document.listeners.visibilitychange();
+  assert.equal(page.delay(), 300000);
+  page.document.hidden = true;
+  await page.document.listeners.visibilitychange();
+  assert.equal(page.delay(), undefined);
+  await page.refresh(275000);
+  page.document.hidden = false;
+  await page.document.listeners.visibilitychange();
+  assert.equal(page.delay(), 25000);
+  assert.equal(page.requests.length, 1);
+  await page.refresh(25000);
+  assert.equal(page.requests.length, 2);
 });

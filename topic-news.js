@@ -18,7 +18,7 @@
 
   const [label, name] = topics[topic];
   const refreshMs = 300000;
-  let lastAttempt = -Infinity;
+  let lastAttempt = -Infinity, refreshTimer;
   let inProgress = false;
   let pendingItems;
 
@@ -114,7 +114,15 @@
 
   async function load() {
     const now = Date.now();
-    if (document.hidden || inProgress || now - lastAttempt < refreshMs) return;
+    clearTimeout(refreshTimer);
+    if (document.hidden) return;
+    const elapsed = now - lastAttempt;
+    if (elapsed >= 0 && elapsed < refreshMs) {
+      refreshTimer = setTimeout(load, refreshMs - elapsed);
+      return;
+    }
+    refreshTimer = setTimeout(load, refreshMs);
+    if (inProgress) return;
     inProgress = true;
     lastAttempt = now;
     try {
@@ -148,6 +156,6 @@
     if (pendingItems && !grid.contains(document.activeElement)) show(pendingItems);
   }));
   document.addEventListener('visibilitychange', load);
-  setInterval(load, refreshMs);
+
   load();
 })();

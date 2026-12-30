@@ -3,6 +3,7 @@ import {extractArticle, isBitcoinMagazineVideo, normalizeVideoStory, summarizeAr
 import {fetchPublisherArticle, publisherUrl} from './brief-publisher.mjs';
 
 const cacheSeconds = {article: 86400, 'video-preview': 180, feed: 180, unavailable: 90};
+const recheckMs = 180_000;
 const methods = 'GET, HEAD, OPTIONS';
 const pendingBriefs = new Map();
 
@@ -17,7 +18,9 @@ async function withBrowserCache(response, publisher) {
     const summary = videoPreview(brief.summary, brief.title);
     result = Response.json({...brief, coverage: summary.length ? 'video-preview' : 'unavailable', summary}, response);
   }
-  result.headers.set('Cache-Control', 'public, max-age=60');
+  const expires = Number(result.headers.get('X-Brief-Expires'));
+  const seconds = expires ? Math.max(0, Math.floor((expires - Date.now()) / 1000)) : 60;
+  result.headers.set('Cache-Control', 'public, max-age=' + Math.min(60, seconds));
   for (const header of ['X-Brief-Revision', 'X-Brief-Recheck', 'X-Brief-Expires']) result.headers.delete(header);
   return result;
 }
@@ -33,7 +36,8 @@ async function lookupStory(loadNews, url) {
   const response = await loadNews();
   if (!response.ok) throw new Error('News feed unavailable');
   const feed = await response.json();
-  return feed.items.find(item => publisherUrl(item.link)?.url.href === url.href);
+  const story = feed.items.find(item => publisherUrl(item.link)?.url.href === url.href);
+  return {story, updatedAt: Date.parse(feed.updatedAt)};
 }
 
 function revisionFor(story) {
@@ -62,9 +66,26 @@ function storeBrief(cache, key, ctx, body, revision) {
   const response = reply(body);
   response.headers.set('Cache-Control', 'public, max-age=' + lifetime);
   response.headers.set('X-Brief-Revision', revision);
-  response.headers.set('X-Brief-Recheck', String(now + Math.min(lifetime, 180) * 1000));
+  response.headers.set('X-Brief-Recheck', String(now + Math.min(lifetime * 1000, recheckMs)));
   response.headers.set('X-Brief-Expires', String(now + lifetime * 1000));
   ctx.waitUntil(Promise.resolve().then(() => cache.put(key, response)).catch(() => {}));
+}
+
+function recordUnchanged(cache, key, ctx, cached, updatedAt) {
+  const now = Date.now();
+  const expires = Number(cached.headers.get('X-Brief-Expires'));
+  const remaining = Math.floor((expires - now) / 1000);
+  // A stale inventory may have started a background refresh. Never postpone
+  // the next check beyond that inventory's freshness or the original expiry.
+  const next = Math.min(expires, updatedAt + recheckMs);
+  if (!Number.isFinite(updatedAt) || updatedAt > now || next <= now || remaining < 1) return;
+  const headers = new Headers(cached.headers);
+  headers.delete('Age');
+  headers.delete('Date');
+  headers.set('Cache-Control', 'public, max-age=' + remaining);
+  headers.set('X-Brief-Recheck', String(next));
+  const stored = new Response(cached.clone().body, {headers});
+  ctx.waitUntil(Promise.resolve().then(() => cache.put(key, stored)).catch(() => {}));
 }
 
 async function publisherSummary(story, publisher, options) {
@@ -119,9 +140,12 @@ export async function loadBrief(request, ctx, loadNews, options = {}) {
   } catch { cached = undefined; }
 
   const original = {link: publisher.url.href, source: publisher.source, coverage: 'unavailable', summary: []};
-  let story;
-  try { story = await lookupStory(loadNews, publisher.url); }
-  catch { return cached ? withBrowserCache(cached, publisher) : reply(original, 503); }
+  let inventory;
+  try { inventory = await lookupStory(loadNews, publisher.url); }
+  catch { /* A previously read brief can still be served until it expires. */ }
+  if (cached && Number(cached.headers.get('X-Brief-Expires')) <= Date.now()) cached = undefined;
+  if (!inventory) return cached ? withBrowserCache(cached, publisher) : reply(original, 503);
+  const {story, updatedAt} = inventory;
 
   // Fetch publisher text only for known articles. Keep previously read briefs
   // reachable from cache once they roll off the live pages.
@@ -129,7 +153,10 @@ export async function loadBrief(request, ctx, loadNews, options = {}) {
   if (request.method === 'HEAD') return reply(null);
 
   const revision = revisionFor(story);
-  if (cached && cached.headers.get('X-Brief-Revision') === revision) return withBrowserCache(cached, publisher);
+  if (cached && cached.headers.get('X-Brief-Revision') === revision) {
+    recordUnchanged(cache, key, ctx, cached, updatedAt);
+    return withBrowserCache(cached, publisher);
+  }
 
   // The shared promise resolves to a plain summary, with I/O and cache writes
   // performed in the first request's context.

@@ -70,12 +70,19 @@
     } catch { return null; }
   }
   function cacheFeed(state) {
-    const now = Date.now(), feed = state.feed;
-    if (!feed || !['ok', 'stale'].includes(feed.status) || feed.fetchedAt === null || !feed.quotes.some(quote => quoteStatus(quote, now) !== 'unavailable')) return;
+    const now = Date.now(), feed = state.feed, key = CACHE_PREFIX + state.source;
+    // A successful reply supersedes this provider's previous snapshot, even
+    // when it withdraws every quote. Transport failures never call cacheFeed.
     try {
-      const value = JSON.stringify({ version: 1, cachedAt: now, nextAt: Math.min(state.nextAt, now + INTERVAL[state.source]), feed });
-      if (value.length <= CACHE_MAX_CHARS) sessionStorage.setItem(CACHE_PREFIX + state.source, value);
-    } catch { /* Prices still work when session storage is unavailable. */ }
+      if (['ok', 'stale'].includes(feed.status) && feed.fetchedAt !== null && feed.quotes.some(quote => quoteStatus(quote, now) !== 'unavailable')) {
+        const value = JSON.stringify({ version: 1, cachedAt: now, nextAt: Math.min(state.nextAt, now + INTERVAL[state.source]), feed });
+        if (value.length <= CACHE_MAX_CHARS) {
+          sessionStorage.setItem(key, value);
+          return;
+        }
+      }
+    } catch { /* A full store may still let us remove a superseded quote. */ }
+    try { sessionStorage.removeItem(key); } catch { /* Storage is optional. */ }
   }
   function retryDelay(response) {
     if (response.status !== 429 && response.status !== 503) return 0;
@@ -257,7 +264,9 @@
         }
       } catch {
         if (active) {
-          state.feed = state.feed ? { ...state.feed, status: 'stale' } : { status: 'unavailable', quotes: COINS.filter(coin => coin.source === state.source).map(emptyQuote) };
+          // Only usable feeds can become stale. An outage cannot reinstate
+          // prices the provider explicitly marked unavailable.
+          if (state.feed?.status === 'ok') state.feed = { ...state.feed, status: 'stale' };
           // A cache fill may have outlived a disconnected caller. Read the shared
           // cache again soon without changing either provider's refresh limit.
           state.nextAt = Date.now() + Math.max(Math.min(INTERVAL[state.source], 10_000), retryAfterMs);

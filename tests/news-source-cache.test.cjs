@@ -78,7 +78,8 @@ test('cold sources respect HTTP-date, bounded and default backoff', async t => {
   const { load, setTime, flush } = await fixture(t);
   const cases = [
     [source, failure(429, new Date(initialTime + minutes(2)).toUTCString()), minutes(2)],
-    [otherSource, failure(429, '86400'), minutes(30)],
+    [otherSource, failure(429, '86400'), minutes(720)],
+    ['https://long.example/rss', failure(503, '7200'), minutes(120)],
     ['https://third.example/rss', failure(429, 'n/a'), minutes(5)],
     ['https://fourth.example/rss', failure(503), minutes(1)],
     ['https://fifth.example/rss', failure(503, '180'), minutes(3)]

@@ -125,7 +125,7 @@ function categoryFor(title,description){
   const headline=String(title||'').toLowerCase();
   return namedCategory(headline) || (/market|price|exchange|trading|rally|selloff|liquidat/.test(headline)?"markets":"") || namedCategory(description) || "markets";
 }
-const CRYPTO_RE=/bitcoin|\bbtc\b|ethereum|\beth\b|solana|\bsol\b|crypto|digital asset|blockchain|stablecoin|tokeni[sz]|defi|web3|coinbase|binance|kraken/;
+const CRYPTO_RE=/bitcoin|\bbtc\b|ethereum|\beth\b|solana|\bsol\b|crypto|digital asset|blockchain|stablecoin|tokeni[sz]|\bdefi\b|\bdecentrali[sz]ed finance\b|web3|coinbase|binance|kraken/;
 function categoriesFor(title, description) {
   const text = `${title} ${description}`.toLowerCase(), categories = new Set([categoryFor(title, description)]);
   if (/\bbitcoin\b|\bbtc\b/.test(text)) categories.add('bitcoin');
@@ -136,8 +136,37 @@ function categoriesFor(title, description) {
   return [...categories];
 }
 function normalizeTitle(s=""){ return s.toLowerCase().replace(/[^a-z0-9 ]/g," ").replace(/\b(the|a|an|to|of|for|and|in|on|as|with|at|by|from)\b/g," ").replace(/\s+/g," ").trim(); }
-function similarity(a,b){ const na=normalizeTitle(a),nb=normalizeTitle(b);if(na&&na===nb)return 1;const A=new Set(na.split(" ").filter(x=>x.length>2)),B=new Set(nb.split(" ").filter(x=>x.length>2));if(Math.min(A.size,B.size)<4)return 0;let common=0;for(const x of A)if(B.has(x))common++;return common/(A.size+B.size-common); }
-function importance(item){ const t=`${item.title} ${item.description}`.toLowerCase(); let s=item.sourceWeight||0; const rules=[[/hack|exploit|breach|stolen|attack|rollback|outage|bankrupt|insolven|fraud/,8],[/sec|cftc|regulat|law|legislat|court|congress|senate|government|enforcement/,7],[/etf|federal reserve|fed |interest rate|inflation|treasury/,6],[/bitcoin|ethereum|solana/,4],[/binance|coinbase|kraken|tether|circle|stablecoin/,4],[/billion|million|record|surge|plunge|rally|selloff|liquidat/,3]]; for(const [r,n] of rules)if(r.test(t))s+=n; const age=(Date.now()-new Date(item.pubDate).getTime())/36e5; if(Number.isFinite(age))s+=Math.max(0,6-Math.min(age,24)/4); return s; }
+function headlineKey(title) {
+  const normalized = normalizeTitle(title);
+  return {normalized, words: new Set(normalized.split(' ').filter(word => word.length > 2))};
+}
+function similarity(left, right, minimum = 0) {
+  const a = typeof left === 'string' ? headlineKey(left) : left;
+  const b = typeof right === 'string' ? headlineKey(right) : right;
+  if (a.normalized && a.normalized === b.normalized) return 1;
+  const smaller = Math.min(a.words.size, b.words.size);
+  const larger = Math.max(a.words.size, b.words.size);
+  // Even a perfect subset cannot exceed this Jaccard score.
+  if (smaller < 4 || smaller / larger < minimum) return 0;
+  let common = 0;
+  for (const word of a.words) if (b.words.has(word)) common++;
+  return common / (smaller + larger - common);
+}
+function distinctStories(sorted) {
+  const threshold = 0.82;
+  const unique = [], links = new Set(), headlines = [];
+  for (const item of sorted) {
+    if (links.has(item.link)) continue;
+    const key = headlineKey(item.title);
+    if (headlines.some(previous => similarity(previous, key, threshold) >= threshold)) continue;
+    // Only accepted stories may suppress later candidates.
+    links.add(item.link);
+    headlines.push(key);
+    unique.push(item);
+  }
+  return unique;
+}
+function importance(item){ const t=`${item.title} ${item.description}`.toLowerCase(); let s=item.sourceWeight||0; const rules=[[/hack|exploit|breach|stolen|attack|rollback|outage|bankrupt|insolven|fraud/,8],[/\bsec\b|\bcftc\b|regulat|\blaws?\b|legislat|court|congress|senate|government|enforcement/,7],[/\betfs?\b|federal reserve|fed |interest rate|inflation|treasury/,6],[/bitcoin|ethereum|solana/,4],[/binance|coinbase|kraken|tether|circle|stablecoin/,4],[/billion|million|record|surge|plunge|rally|selloff|liquidat/,3]]; for(const [r,n] of rules)if(r.test(t))s+=n; const age=(Date.now()-new Date(item.pubDate).getTime())/36e5; if(Number.isFinite(age))s+=Math.max(0,6-Math.min(age,24)/4); return s; }
 const MAX_FEED_BYTES = 4 * 1024 * 1024;
 async function readFeedBody(response) {
   if (Number(response.headers.get('Content-Length')) > MAX_FEED_BYTES) {
@@ -199,11 +228,7 @@ async function handler(req, res, {summarizeFeedArticle, inventory = false,
     if (error) errors.push(`${FEEDS[index].name}: ${error.message || error}`);
   });
   merged.sort((a,b) => Date.parse(b.pubDate)-Date.parse(a.pubDate));
-  const unique = [];
-  for (const item of merged) {
-    if (unique.some(x => x.link === item.link || similarity(x.title,item.title) >= 0.82)) continue;
-    unique.push(item);
-  }
+  const unique = distinctStories(merged);
   const ranked = unique.map(x => ({...x,category:categoryFor(x.title,x.description),categories:categoriesFor(x.title,x.description),score:importance(x)}))
     .sort((a,b) => Date.parse(b.pubDate)-Date.parse(a.pubDate) || b.score-a.score);
   const items = (inventory ? storyInventory(ranked) : topicItems(ranked, topic)).map(({sourceWeight,...story}) => story);

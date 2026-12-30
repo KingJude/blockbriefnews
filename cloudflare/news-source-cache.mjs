@@ -2,7 +2,7 @@ const FRESH_FOR = 3 * 60_000;
 const KEEP_FOR = 12 * 60 * 60_000;
 const DEFAULT_RETRY = 60_000;
 const DEFAULT_RATE_LIMIT_RETRY = 5 * 60_000;
-const MAX_RETRY = 30 * 60_000;
+const MAX_RETRY = KEEP_FOR;
 
 function sourceKey(origin, sourceUrl, state) {
   const url = new URL('/api/_news-source/v1', origin);

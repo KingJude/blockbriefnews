@@ -39,6 +39,7 @@ async function harness(feed = defaultFeed, rootCount = 1, options = {}) {
   const sessionStorage = {
     getItem(key) { if (options.blockStorage) throw Error('Storage denied'); return storage.get(key) ?? null; },
     setItem(key, value) { if (options.blockStorage) throw Error('Storage denied'); storage.set(key, value); },
+    removeItem(key) { if (options.blockStorage) throw Error('Storage denied'); storage.delete(key); },
   };
   const instrumentedIntl = { NumberFormat: function(...args) {
     formatting.constructors++;
@@ -139,6 +140,51 @@ test('unavailable feeds cannot present prices even when their payload contains r
   const page = await harness(source => ({...defaultFeed(source), status: 'unavailable'}), 1, {cards: true});
   assert.doesNotMatch(page.root.textContent + page.cards.textContent, /12,345|0\.0000345/);
   assert.ok(byClass(page.cards, 'price').every(price => price.textContent === '—'));
+});
+
+test('withdrawn quotes stay hidden across navigation, transport errors and subsequent recovery', async () => {
+  for (const status of ['unavailable', 'unconfigured', 'unknown']) {
+    const page = await harness((source, now) => {
+      if (now === START + 5_000) return { ...defaultFeed(source), status };
+      if (now === START + 10_000) throw Error('Offline');
+      return defaultFeed(source, now);
+    }, 1, { cards: true });
+    const sol = view => byClass(view.root, 'bbn-ticker-item')[2];
+    const card = view => byClass(view.cards, 'price')[2].textContent;
+    assert.equal(card(page), '$12,345.68');
+    await page.advance(5_000);
+    assert.equal(card(page), '—');
+    assert.ok(page.storage.has('bbncrypto-tickerv1:coinmarketcap'));
+    assert.ok(!page.storage.has('bbncrypto-tickerv1:jupiter'));
+    const next = await harness(() => new Promise(() => {}), 1, { storage: page.storage, now: START + 6_000, cards: true });
+    assert.equal(card(next), '—');
+    assert.doesNotMatch(sol(next).textContent, /12,345/);
+    assert.deepEqual(next.calls.map(call => call.source), ['jupiter']);
+    await page.advance(5_000);
+    assert.equal(card(page), '—', 'offline must not promote an unavailable feed to stale');
+    assert.doesNotMatch(sol(page).textContent, /12,345/);
+    await page.advance(5_000);
+    assert.equal(card(page), '$12,345.68');
+    assert.ok(page.storage.has('bbncrypto-tickerv1:jupiter'));
+  }
+});
+
+test('an empty or expired replacement evicts its old snapshot, but transport errors retain usable quotes until expiry', async () => {
+  for (const quotes of [[], [row(SOL, 'jupiter', { updatedAt: START - 120_000 })]]) {
+    const page = await harness((source, now) => now === START ? defaultFeed(source) : { ...defaultFeed(source), quotes });
+    await page.advance(5_000);
+    assert.ok(!page.storage.has('bbncrypto-tickerv1:jupiter'));
+  }
+  const page = await harness((source, now) => now === START ? defaultFeed(source) :
+    { ok: false, status: 503, headers: { get() { return '180'; } } }, 1, { cards: true });
+  const price = byClass(page.cards, 'price')[2];
+  await page.advance(5_000);
+  assert.ok(page.storage.has('bbncrypto-tickerv1:jupiter'));
+  assert.equal(price.textContent, '$12,345.68');
+  assert.equal(byClass(page.cards, 'chg')[2].className, 'chg');
+  await page.advance(115_001);
+  assert.equal(price.textContent, '—');
+  assert.equal(page.calls.filter(call => call.source === 'jupiter').length, 2);
 });
 
 test('keeps delayed provider quotes neutral with a 24h label and blanks them on expiry without another CMC request', async () => {

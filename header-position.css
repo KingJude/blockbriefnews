@@ -9,3 +9,6 @@ a:focus-visible,button:focus-visible,select:focus-visible{outline:2px solid #24d
 .filter,.fried-pause,.language-control select{min-height:44px}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 @media(max-width:900px){.site-header-spacer{height:var(--site-header-height,172px)}}
+/* Headlines may contain an unbroken token address or transaction ID. */
+.lead,.mini,.card{min-width:0;overflow-wrap:anywhere}
+.side{min-width:0}

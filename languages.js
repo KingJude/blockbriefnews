@@ -91,6 +91,7 @@
     'Loading story…':['正在加载报道…','Cargando noticia…'], 'Original reporting':['原始报道','Información original'],
     'BlockBrief brief':['BlockBrief 简报','Resumen de BlockBrief'],
     'Selected excerpts from the publisher’s article.':['节选自发布方的原始报道。','Fragmentos seleccionados del artículo original.'],
+    'Based on the publisher’s video description.':['根据发布方的视频简介整理。','Basado en la descripción del video del editor.'],
     'Based on the publisher’s feed description.':['根据发布方的订阅源简介整理。','Basado en la descripción del feed del editor.'],
     'A brief is unavailable for this story.':['这篇报道暂无简报。','No hay un resumen disponible para esta noticia.'],
     'This story link is unavailable.':['此报道链接不可用。','El enlace de esta noticia no está disponible.'],
@@ -172,7 +173,8 @@
       cache[attr] = {source, output}; attributes.set(el, cache);
       }
     }
-    observer.observe(root, {subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['aria-label','placeholder']});
+    // English is the source language. Live ticker and clock updates need no translation pass.
+    if (locale !== 'en') observer.observe(root, {subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['aria-label','placeholder']});
     }
   }
   function changeLanguage() {

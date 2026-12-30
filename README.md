@@ -12,10 +12,10 @@ timeout. Oversized or unavailable sources do not discard other publishers' news.
 prices continue to use SolanaDEX's shared provider feeds, with the existing
 freshness validation and retry behavior. No database or private API key is needed.
 
-Build and validate before publishing:
+Build and validate locally before a manual release:
 
 ```sh
-npx wrangler deploy
+node --test tests/*.test.cjs && node scripts/update-csp.cjs --check && node cloudflare/build.cjs
 ```
 
 The root `wrangler.jsonc` is discoverable by Cloudflare Builds. Its custom build
@@ -39,10 +39,20 @@ the host does not transfer domain registration.
 Cloudflare Builds is connected to `KingJude/blockbriefnews` and watches `main`.
 Its production configuration uses root directory `/`, build command
 `node --test tests/*.test.cjs && node scripts/update-csp.cjs --check && node cloudflare/build.cjs`,
-and deploy command `npx wrangler deploy`. Changes merged into `main` trigger
-validation and publishing automatically. Preview builds are disabled. The build
-token is managed in Cloudflare and is not stored in this repository.
+and a separate deploy step. The build token no longer has publishing permissions.
+Keep releases manual and confined to this Worker. Verify the active deployment,
+asset and service bindings, and live release marker before and after switching
+traffic. Preview URLs stay disabled. Never restore account-wide deployment access
+to the build token.
 
+When using the manual upload API with the original v24/v25 static bundle, run
+`node cloudflare/pack-worker.cjs 4b66bc2c22e47bdd640d0b90b446cb32143515de`
+after building. Verify that the original bundle is still attached to the most
+recent version before using this option. The resulting `.cloudflare/retained`
+directory contains Worker modules and metadata with the changed text assets
+included. Use a full asset upload for new or removed files, a different static
+baseline, or asset configuration changes. A standard full build already
+contains the current files and needs no extra packaging.
 
 ## Content Security Policy
 
